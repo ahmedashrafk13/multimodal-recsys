@@ -1,0 +1,22 @@
+# torch/torchvision: install the CUDA build first, e.g.
+#   pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu118
+torch>=2.2
+torchvision
+numpy
+pandas
+pyarrow
+scipy
+scikit-learn
+lightgbm
+faiss-cpu
+sentence-transformers
+open_clip_torch
+fastapi
+uvicorn
+python-multipart
+requests
+pillow
+tqdm
+pytest
+httpx
+kafka-python  # optional: only used when KAFKA_BOOTSTRAP is set

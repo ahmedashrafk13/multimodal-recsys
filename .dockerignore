@@ -1,0 +1,8 @@
+.venv
+data
+artifacts
+results
+logs
+tests
+.pytest_cache
+**/__pycache__

@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multimodal Recommender Demo</title>
+<style>
+  :root {
+    --bg: #fbfaf8; --fg: #1d1c1a; --muted: #6b6760; --line: #dedad3; --card: #ffffff; --accent: #1f4e79;
+    --focus: #1f4e79;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161616; --fg: #ecebe8; --muted: #a29e97; --line: #34322f; --card: #1f1f1f; --accent: #8db8e0;
+            --focus: #8db8e0; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 16px/1.55 Georgia, "Iowan Old Style", "Times New Roman", serif; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 32px 16px 64px; }
+  header { border-bottom: 1px solid var(--fg); padding-bottom: 12px; margin-bottom: 28px; }
+  h1 { font-size: 1.9rem; margin: 0 0 4px; font-weight: 600; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--muted); }
+  h2 { font-size: 1.2rem; margin: 0 0 6px; }
+  section { border-bottom: 1px solid var(--line); padding: 20px 0 28px; }
+  .note { color: var(--muted); font-size: 0.93rem; margin: 0 0 14px; }
+  form { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; margin-bottom: 18px; }
+  label { display: flex; flex-direction: column; gap: 4px; font: 0.85rem/1.3 system-ui, sans-serif; color: var(--muted); }
+  input[type=text], input[type=number], select, input[type=file] {
+    font: 1rem system-ui, sans-serif; color: var(--fg); background: var(--card); border: 1px solid var(--line);
+    padding: 8px 10px; min-height: 44px; border-radius: 2px; }
+  input[type=text] { min-width: min(340px, 100%); }
+  .check { flex-direction: row; align-items: center; min-height: 44px; gap: 8px; }
+  button { font: 600 0.95rem system-ui, sans-serif; background: var(--fg); color: var(--bg); border: 0;
+           padding: 0 18px; min-height: 44px; border-radius: 2px; cursor: pointer; }
+  button:hover { opacity: 0.88; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+  @media (max-width: 720px) { .cols { grid-template-columns: 1fr; } }
+  h3 { font: 600 0.8rem system-ui, sans-serif; text-transform: uppercase; letter-spacing: 0.06em;
+       color: var(--muted); margin: 0 0 10px; }
+  ol.grid { list-style: none; padding: 0; margin: 0; display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 14px; }
+  .item { background: var(--card); border: 1px solid var(--line); padding: 8px; font: 0.82rem/1.35 system-ui, sans-serif; }
+  .item img, .item .noimg { width: 100%; aspect-ratio: 1; object-fit: contain; background: #fff; display: block; margin-bottom: 6px; }
+  .item .noimg { display: grid; place-items: center; color: #777; font-size: 0.75rem; }
+  .item .t { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .item .m { color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .preview { max-width: 160px; max-height: 160px; border: 1px solid var(--line); display: none; margin-bottom: 14px; }
+  .status { font: 0.85rem system-ui, sans-serif; color: var(--muted); min-height: 1.3em; margin: 0 0 12px; }
+  .timings { font: 0.85rem ui-monospace, Consolas, monospace; color: var(--muted); margin: 0 0 12px; }
+  footer { color: var(--muted); font-size: 0.85rem; padding-top: 20px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Multimodal Product Search and Recommendations</h1>
+    <p>Two-tower retrieval, SASRec, LambdaMART re-ranking and a LinUCB exploration slot, served from one FastAPI process.</p>
+  </header>
+
+  <main>
+  <section aria-labelledby="h-photo">
+    <h2 id="h-photo">Search by product photo</h2>
+    <p class="note">Upload a photo. The same image is searched with both image encoders so you can compare them directly:
+      CLIP ViT-B/32 and a ResNet-50 fine-tuned contrastively against product text.</p>
+    <form id="f-photo">
+      <label>Product photo <input type="file" id="photo" accept="image/*" required></label>
+      <label>Results <input type="number" id="k-photo" value="8" min="1" max="50"></label>
+      <button type="submit">Find similar products</button>
+    </form>
+    <img id="preview" class="preview" alt="The uploaded photo">
+    <p class="status" id="s-photo" role="status" aria-live="polite"></p>
+    <div class="cols">
+      <div><h3>CLIP ViT</h3><ol class="grid" id="r-clip" aria-label="CLIP ViT results"></ol></div>
+      <div><h3>ResNet-50 (CNN)</h3><ol class="grid" id="r-cnn" aria-label="ResNet-50 results"></ol></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-text">
+    <h2 id="h-text">Search by description</h2>
+    <form id="f-text">
+      <label>Describe a product <input type="text" id="q" value="racing game for the whole family" required></label>
+      <button type="submit">Search</button>
+    </form>
+    <p class="status" id="s-text" role="status" aria-live="polite"></p>
+    <div class="cols">
+      <div><h3>CLIP ViT</h3><ol class="grid" id="t-clip" aria-label="CLIP ViT text search results"></ol></div>
+      <div><h3>ResNet-50 (CNN)</h3><ol class="grid" id="t-cnn" aria-label="ResNet-50 text search results"></ol></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-rec">
+    <h2 id="h-rec">Recommendations for a user</h2>
+    <p class="note">Runs the full pipeline for one user id from the dataset. With exploration on, the bandit may move an
+      exploratory item into the first slot.</p>
+    <form id="f-rec">
+      <label>User id <input type="number" id="user" value="0" min="0" required></label>
+      <label class="check"><input type="checkbox" id="explore"> Exploration slot</label>
+      <button type="submit">Recommend</button>
+    </form>
+    <p class="status" id="s-rec" role="status" aria-live="polite"></p>
+    <p class="timings" id="timings"></p>
+    <ol class="grid" id="r-rec" aria-label="Recommended products"></ol>
+  </section>
+  </main>
+
+  <footer>API: <a href="/docs">/docs</a> · <a href="/stats">/stats</a> · <a href="/health">/health</a></footer>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+
+function card(it) {
+  const li = document.createElement("li");
+  li.className = "item";
+  if (it.image_url) {
+    const img = document.createElement("img");
+    img.src = it.image_url; img.loading = "lazy"; img.alt = it.title || "Product image";
+    li.appendChild(img);
+  } else {
+    const d = document.createElement("div"); d.className = "noimg"; d.textContent = "No image"; li.appendChild(d);
+  }
+  const t = document.createElement("div"); t.className = "t"; t.textContent = it.title || it.asin; li.appendChild(t);
+  const m = document.createElement("div"); m.className = "m";
+  m.textContent = [it.store, it.score != null ? "score " + it.score.toFixed(3) : null].filter(Boolean).join(" · ");
+  li.appendChild(m);
+  return li;
+}
+
+function fill(listId, items) {
+  const ol = $(listId); ol.replaceChildren(...items.map(card));
+}
+
+async function getJSON(url, opts) {
+  const r = await fetch(url, opts);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return r.json();
+}
+
+$("photo").addEventListener("change", () => {
+  const f = $("photo").files[0];
+  if (f) { $("preview").src = URL.createObjectURL(f); $("preview").style.display = "block"; }
+});
+
+$("f-photo").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = $("photo").files[0]; if (!f) return;
+  const k = $("k-photo").value;
+  $("s-photo").textContent = "Searching…";
+  const run = async (enc, list) => {
+    const fd = new FormData(); fd.append("file", f);
+    try { fill(list, (await getJSON(`/search/image?encoder=${enc}&k=${k}`, {method: "POST", body: fd})).results); }
+    catch (err) { $(list).replaceChildren(); return `${enc}: ${err.message}`; }
+  };
+  const errs = (await Promise.all([run("clip", "r-clip"), run("cnn", "r-cnn")])).filter(Boolean);
+  $("s-photo").textContent = errs.length ? errs.join("; ") : "";
+});
+
+$("f-text").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const q = encodeURIComponent($("q").value);
+  $("s-text").textContent = "Searching…";
+  const run = async (enc, list) => {
+    try { fill(list, (await getJSON(`/search/text?encoder=${enc}&k=8&q=${q}`)).results); }
+    catch (err) { $(list).replaceChildren(); return `${enc}: ${err.message}`; }
+  };
+  const errs = (await Promise.all([run("clip", "t-clip"), run("cnn", "t-cnn")])).filter(Boolean);
+  $("s-text").textContent = errs.length ? errs.join("; ") : "";
+});
+
+$("f-rec").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("s-rec").textContent = "Ranking…";
+  try {
+    const r = await getJSON(`/recommend/${$("user").value}?k=12&explore=${$("explore").checked}`);
+    fill("r-rec", r.items);
+    $("s-rec").textContent = `${r.history_len} past interactions, ${r.n_candidates} candidates` +
+      (r.explored ? ", first slot is exploratory" : "");
+    $("timings").textContent = Object.entries(r.timings_ms).map(([k, v]) => `${k.replace("_ms", "")} ${v.toFixed(1)} ms`).join("  ·  ");
+  } catch (err) { $("s-rec").textContent = err.message; $("r-rec").replaceChildren(); $("timings").textContent = ""; }
+});
+</script>
+</body>
+</html>
