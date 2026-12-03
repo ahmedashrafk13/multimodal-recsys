@@ -9,8 +9,8 @@ off-policy evaluation), <ds>_serving.json (FAISS and API latency) and <ds>_repla
 Missing files are skipped, so it can be run after any subset of stages.
 
 Numbers with "±" are mean ± standard deviation over training seeds. Significance tests are paired bootstraps
-over test requests (same requests, both models), run on seed 0, plus the count of seeds in which the
-difference has the same sign.
+over test requests (same requests, both models), pooled over training seeds by a two-level bootstrap, plus
+the count of seeds in which the difference has the same sign.
 """
 from __future__ import annotations
 
@@ -154,6 +154,40 @@ def paired_bootstrap(a: np.ndarray, b: np.ndarray, n_boot: int = 2000, seed: int
             "p": max(float(p), 1.0 / n_boot), "rel": float(d.mean() / max(b.mean(), 1e-12))}
 
 
+def pooled_bootstrap(A: np.ndarray, B: np.ndarray, paired_seeds: bool, n_boot: int = 2000, seed: int = 0) -> dict:
+    """Two-level bootstrap of mean(A) - mean(B) over training seeds and test requests.
+
+    A is (seeds_a, requests), B is (seeds_b, requests); a deterministic model has one row. Each resample draws
+    seeds with replacement (the same draw for both models when they were trained on the same seeds, since the
+    seeds then share candidate pools and data order), averages every request over the drawn seeds, then
+    resamples requests. The interval therefore covers training noise as well as which users were sampled."""
+    rng = np.random.default_rng(seed)
+    A, B = A.astype(np.float64), B.astype(np.float64)
+    n = A.shape[1]
+    boots = np.empty(n_boot)
+    for k in range(n_boot):
+        sa = rng.integers(0, len(A), len(A))
+        sb = sa if paired_seeds else rng.integers(0, len(B), len(B))
+        d = A[sa].mean(0) - B[sb].mean(0)
+        boots[k] = d[rng.integers(0, n, n)].mean()
+    diff = float(A.mean() - B.mean())
+    p = 2 * min((boots <= 0).mean(), (boots >= 0).mean())
+    return {"diff": diff, "lo": float(np.percentile(boots, 2.5)), "hi": float(np.percentile(boots, 97.5)),
+            "p": max(float(p), 1.0 / n_boot), "rel": diff / max(float(B.mean()), 1e-12)}
+
+
+def per_request(pdir: Path, name: str, seeds: list[int], key: str = "ndcg@10") -> np.ndarray | None:
+    """(seeds, requests) matrix of one model's per-request metric; seed 0 files carry no suffix."""
+    rows = []
+    for s in seeds:
+        f = pdir / f"{slug(name)}{'' if s == 0 else f'_s{s}'}.npz"
+        if f.exists():
+            rows.append(np.load(f)[key])
+    if not rows or len({len(r) for r in rows}) != 1:
+        return None
+    return np.stack(rows)
+
+
 def protocol_stats(results: Path, ds: str) -> dict | None:
     """Test-protocol facts (needs the processed data); cached to results/<ds>_protocol.json."""
     q = results / f"{ds}_protocol.json"
@@ -213,22 +247,31 @@ def render(results: Path, ds: str) -> str:
     # ---------------------------------------------------------------- 2. significance
     pdir = results / "per_request"
     sig = []
+    n_seeds_max = 1
     for label, a, b in COMPARISONS:
-        fa, fb = pdir / f"{slug(a)}.npz", pdir / f"{slug(b)}.npz"
-        if not (fa.exists() and fb.exists()):
+        sa, sb = sorted(M.get(a, {})), sorted(M.get(b, {}))
+        A, B = per_request(pdir, a, sa), per_request(pdir, b, sb)
+        if A is None or B is None or A.shape[1] != B.shape[1]:
             continue
-        za, zb = np.load(fa), np.load(fb)
-        if len(za["ndcg@10"]) != len(zb["ndcg@10"]):
-            continue
-        t = paired_bootstrap(za["ndcg@10"], zb["ndcg@10"])
-        common = sorted(set(M.get(a, {})) & set(M.get(b, {})))
-        wins = sum(M[a][s]["results"]["all"]["ndcg@10"] > M[b][s]["results"]["all"]["ndcg@10"] for s in common)
+        n_seeds_max = max(n_seeds_max, len(A), len(B))
+        t = pooled_bootstrap(A, B, paired_seeds=sa == sb and len(A) == len(B))
+        # a deterministic model (one run) is compared with every seed of the other
+        common = sa if len(sb) == 1 else sb if len(sa) == 1 else sorted(set(sa) & set(sb))
+
+        def nd(m, s, own):
+            return M[m][s if len(own) > 1 else own[0]]["results"]["all"]["ndcg@10"]
+
+        wins = sum(nd(a, s, sa) > nd(b, s, sb) for s in common)
         verdict = "yes" if t["lo"] > 0 else ("worse" if t["hi"] < 0 else "no")
         sig.append([label, f"{t['diff']:+.4f} ({_pct(t['rel'])})", f"[{t['lo']:+.4f}, {t['hi']:+.4f}]",
                     "<0.001" if t["p"] <= 0.001 else f"{t['p']:.3f}", f"{wins}/{len(common)}", verdict])
     if sig:
-        parts.append("### Which differences are real?\n\nPaired bootstrap over the test users (2,000 resamples, "
-                     "seed 0): NDCG@10 of the first model minus the second, with its 95% interval. \"Seeds\" counts "
+        pooled = (f"Each of the 2,000 resamples first draws training seeds with replacement from the {n_seeds_max} "
+                  "available (the same draw for both models when they share seeds) and averages every user's score "
+                  "over them, then resamples the test users, so the interval covers training noise as well as "
+                  "user sampling. Deterministic baselines have a single run. ") if n_seeds_max > 1 else ""
+        parts.append("### Which differences are real?\n\nPaired bootstrap over the test users: mean NDCG@10 of the "
+                     "first model minus the second, with its 95% interval. " + pooled + "\"Seeds\" counts "
                      "the training seeds in which the first model scored higher. A difference counts as significant "
                      "only when the interval excludes zero.\n\n" + _table(
                          ["Comparison", "Δ NDCG@10", "95% CI", "p", "Seeds", "Significant"], sig,
@@ -344,25 +387,45 @@ def render(results: Path, ds: str) -> str:
                      f"ranker's top-1 click rate is {c['ranker_top1_ctr']:.4f} and an oracle picking the best arm "
                      f"gets {c['oracle_ctr']:.4f}. Mean ± 95% CI over 5 seeds.\n\n" +
                      _table(["Policy", "Expected CTR", "Explore rate", "Unique items shown"], rows))
-        rows = []
-        for k, v in bd["ope"].items():
-            t = v["true"]
-            rows.append([k, f"{t:.4f}"] + [f"{v[e]:.4f} ({abs(v[e] - t) / max(t, 1e-9):.1%})"
-                                            for e in ("IPS", "SNIPS", "DM", "DR")] + [f"{v.get('ess', 0):,.0f}"])
-        parts.append("### Off-policy evaluation\n\nLogs were collected by a softmax logging policy (T=3) on half the "
-                     "requests; each target policy is scored from those logs only, then compared with its true "
-                     "value from the simulator (relative error in brackets).\n\n" + _table(
-                         ["Target policy", "True value", "IPS", "SNIPS", "Direct method", "Doubly robust",
-                          "Effective sample size"], rows))
+        EST = ("IPS", "SNIPS", "DM", "DR")
+
+        def cell(v, e):
+            if e + "_bias" in v:  # repeated log draws: systematic bias, then the typical error of one draw
+                return f"{v[e + '_bias']:+.1%} ({v[e + '_mae']:.1%})"
+            return f"{v[e]:.4f} ({abs(v[e] - v['true']) / max(v['true'], 1e-9):.1%})"
+
+        first = next(iter(bd["ope"].values()))
+        draws = first.get("draws", 1)
+        rows = [[k, f"{v['true']:.4f}"] + [cell(v, e) for e in EST] + [f"{v.get('ess', 0):,.0f}"]
+                for k, v in bd["ope"].items()]
+        if draws > 1:
+            how = (f"Each target policy is scored from {draws} independent draws of logs collected by a softmax "
+                   "logging policy (T=3) on half the requests, and compared with its true value from the "
+                   "simulator. Each cell gives the estimator's bias (its mean over the draws minus the true value, "
+                   "relative to the true value) and, in brackets, the typical error of a single draw (mean "
+                   "absolute relative error). Effective sample size is the mean over draws. Training seed 0 is "
+                   f"shown; the other seeds are in `results/{ds}_bandit_s1.json` and `_s2`.")
+            heads = ["Target policy", "True value", "IPS bias (error)", "SNIPS bias (error)",
+                     "Direct method bias (error)", "Doubly robust bias (error)", "Effective sample size"]
+        else:
+            how = ("Logs were collected by a softmax logging policy (T=3) on half the requests; each target policy "
+                   "is scored from those logs only, then compared with its true value from the simulator "
+                   "(relative error in brackets).")
+            heads = ["Target policy", "True value", "IPS", "SNIPS", "Direct method", "Doubly robust",
+                     "Effective sample size"]
+        parts.append("### Off-policy evaluation\n\n" + how + "\n\n" + _table(heads, rows))
         sw = bd.get("ope_vs_logging")
         if sw:
-            rows = [[f"{x['temperature']:g}", f"{x['logging_value']:.4f}", f"{x['ess']:,.0f}",
-                     f"{abs(x['IPS'] - x['true']) / x['true']:.1%}", f"{abs(x['SNIPS'] - x['true']) / x['true']:.1%}",
-                     f"{abs(x['DR'] - x['true']) / x['true']:.1%}", f"{abs(x['DM'] - x['true']) / x['true']:.1%}"]
-                    for x in sw]
+            def err(x, e):
+                return f"{x[e + '_mae']:.1%}" if e + "_mae" in x else f"{abs(x[e] - x['true']) / x['true']:.1%}"
+
+            rows = [[f"{x['temperature']:g}", f"{x['logging_value']:.4f}", f"{x['ess']:,.0f}"]
+                    + [err(x, e) for e in ("IPS", "SNIPS", "DR", "DM")] for x in sw]
+            avg = f", averaged over {draws} log draws" if draws > 1 else ""
             parts.append("How much must the logging policy explore before LinUCB can be judged offline? The same "
                          "LinUCB policy, evaluated from logs collected at increasing softmax temperature (higher = "
-                         "closer to uniform), with the click rate the logging policy itself earned:\n\n" + _table(
+                         "closer to uniform), with the click rate the logging policy itself earned. Errors are the "
+                         f"typical relative error of one draw{avg}:\n\n" + _table(
                              ["Logging temperature", "Logging CTR", "Effective sample size", "IPS error",
                               "SNIPS error", "DR error", "DM error"], rows))
 

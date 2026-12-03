@@ -21,19 +21,19 @@ _Dataset: `amazon_video_games`. Every metric is over the full catalogue that exi
 
 ### Which differences are real?
 
-Paired bootstrap over the test users (2,000 resamples, seed 0): NDCG@10 of the first model minus the second, with its 95% interval. "Seeds" counts the training seeds in which the first model scored higher. A difference counts as significant only when the interval excludes zero.
+Paired bootstrap over the test users: mean NDCG@10 of the first model minus the second, with its 95% interval. Each of the 2,000 resamples first draws training seeds with replacement from the 3 available (the same draw for both models when they share seeds) and averages every user's score over them, then resamples the test users, so the interval covers training noise as well as user sampling. Deterministic baselines have a single run. "Seeds" counts the training seeds in which the first model scored higher. A difference counts as significant only when the interval excludes zero.
 
 | Comparison | Δ NDCG@10 | 95% CI | p | Seeds | Significant |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Full pipeline vs recent popularity | +0.0017 (+8%) | [-0.0006, +0.0039] | 0.128 | 1/1 | no |
-| Full pipeline vs SASRec alone | +0.0115 (+97%) | [+0.0095, +0.0135] | <0.001 | 3/3 | yes |
-| Re-ranker vs SASRec order of the same pool | +0.0115 (+97%) | [+0.0095, +0.0135] | <0.001 | 3/3 | yes |
-| Multimodal features in the re-ranker | +0.0002 (+1%) | [-0.0015, +0.0020] | 0.787 | 3/3 | no |
-| Co-visitation features in the re-ranker | -0.0004 (-2%) | [-0.0019, +0.0010] | 0.548 | 2/3 | no |
-| Hard vs random negatives (two-tower) | -0.0005 (-4%) | [-0.0015, +0.0004] | 0.326 | 2/3 | no |
-| Image features in the two-tower | -0.0006 (-5%) | [-0.0015, +0.0002] | 0.184 | 2/3 | no |
-| SASRec vs BERT4Rec | -0.0011 (-8%) | [-0.0025, +0.0004] | 0.144 | 0/3 | no |
-| SASRec: full-softmax CE vs original BCE | +0.0012 (+11%) | [-0.0004, +0.0028] | 0.139 | 3/3 | no |
+| Full pipeline vs recent popularity | +0.0022 (+10%) | [-0.0001, +0.0044] | 0.062 | 3/3 | no |
+| Full pipeline vs SASRec alone | +0.0122 (+105%) | [+0.0101, +0.0144] | <0.001 | 3/3 | yes |
+| Re-ranker vs SASRec order of the same pool | +0.0122 (+105%) | [+0.0101, +0.0144] | <0.001 | 3/3 | yes |
+| Multimodal features in the re-ranker | +0.0023 (+11%) | [-0.0001, +0.0048] | 0.054 | 3/3 | no |
+| Co-visitation features in the re-ranker | +0.0008 (+3%) | [-0.0010, +0.0028] | 0.379 | 2/3 | no |
+| Hard vs random negatives (two-tower) | +0.0001 (+0.5%) | [-0.0008, +0.0009] | 0.896 | 2/3 | no |
+| Image features in the two-tower | +0.0003 (+3%) | [-0.0007, +0.0015] | 0.502 | 2/3 | no |
+| SASRec vs BERT4Rec | -0.0010 (-8%) | [-0.0022, +0.0002] | 0.099 | 0/3 | no |
+| SASRec: full-softmax CE vs original BCE | +0.0016 (+16%) | [+0.0003, +0.0028] | 0.010 | 3/3 | yes |
 
 ### Result groups (NDCG@10)
 
@@ -130,23 +130,23 @@ Held-out gallery of 2,560 products the heads never trained on; each product's te
 
 ### Off-policy evaluation
 
-Logs were collected by a softmax logging policy (T=3) on half the requests; each target policy is scored from those logs only, then compared with its true value from the simulator (relative error in brackets).
+Each target policy is scored from 20 independent draws of logs collected by a softmax logging policy (T=3) on half the requests, and compared with its true value from the simulator. Each cell gives the estimator's bias (its mean over the draws minus the true value, relative to the true value) and, in brackets, the typical error of a single draw (mean absolute relative error). Effective sample size is the mean over draws. Training seed 0 is shown; the other seeds are in `results/amazon_video_games_bandit_s1.json` and `_s2`.
 
-| Target policy | True value | IPS | SNIPS | Direct method | Doubly robust | Effective sample size |
+| Target policy | True value | IPS bias (error) | SNIPS bias (error) | Direct method bias (error) | Doubly robust bias (error) | Effective sample size |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| greedy (no exploration) | 0.0544 | 0.0633 (16.4%) | 0.0649 (19.4%) | 0.0644 (18.5%) | 0.0648 (19.1%) | 1,509 |
-| eps-greedy ranker (eps=0.1) | 0.0540 | 0.0649 (20.3%) | 0.0669 (24.1%) | 0.0633 (17.3%) | 0.0667 (23.6%) | 1,755 |
-| LinUCB (alpha=0.1) [frozen] | 0.0555 | 0.0368 (33.8%) | 0.0355 (36.0%) | 0.0566 (1.9%) | 0.0313 (43.7%) | 36 |
+| greedy (no exploration) | 0.0544 | -2.4% (7.3%) | -2.5% (7.2%) | -2.2% (7.0%) | -2.5% (7.2%) | 1,552 |
+| eps-greedy ranker (eps=0.1) | 0.0540 | -3.0% (7.4%) | -3.1% (7.6%) | -2.6% (6.6%) | -3.2% (7.7%) | 1,794 |
+| LinUCB (alpha=0.1) [frozen] | 0.0555 | -5.2% (16.6%) | -6.1% (17.9%) | -2.8% (6.9%) | -7.1% (18.3%) | 137 |
 
-How much must the logging policy explore before LinUCB can be judged offline? The same LinUCB policy, evaluated from logs collected at increasing softmax temperature (higher = closer to uniform), with the click rate the logging policy itself earned:
+How much must the logging policy explore before LinUCB can be judged offline? The same LinUCB policy, evaluated from logs collected at increasing softmax temperature (higher = closer to uniform), with the click rate the logging policy itself earned. Errors are the typical relative error of one draw, averaged over 20 log draws:
 
 | Logging temperature | Logging CTR | Effective sample size | IPS error | SNIPS error | DR error | DM error |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.0502 | 9 | 32.7% | 29.2% | 28.9% | 24.2% |
-| 3 | 0.0500 | 207 | 18.1% | 33.3% | 25.9% | 13.0% |
-| 10 | 0.0477 | 335 | 1.5% | 7.5% | 6.0% | 0.6% |
-| 30 | 0.0486 | 294 | 24.5% | 33.2% | 31.2% | 6.0% |
-| 1000 | 0.0517 | 278 | 44.5% | 42.6% | 45.0% | 13.3% |
+| 1 | 0.0540 | 65 | 72.0% | 70.7% | 80.0% | 12.0% |
+| 3 | 0.0521 | 136 | 36.0% | 38.3% | 39.7% | 9.7% |
+| 10 | 0.0511 | 342 | 15.5% | 15.3% | 15.1% | 9.1% |
+| 30 | 0.0513 | 308 | 22.7% | 23.2% | 22.6% | 11.1% |
+| 1000 | 0.0508 | 280 | 23.8% | 23.0% | 23.2% | 11.9% |
 
 ### Serving: FAISS (d=64, 2,000 real user queries, CPU)
 

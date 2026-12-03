@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm 
 RUN useradd -m -u 1000 user
 USER user
 ENV HOME=/home/user PATH=/home/user/.local/bin:$PATH PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
-    MMREC_DEVICE=cpu MMREC_DATA=/home/user/app/data MMREC_ARTIFACTS=/home/user/app/artifacts \
+    MMREC_CPU=1 MMREC_DATA=/home/user/app/data MMREC_ARTIFACTS=/home/user/app/artifacts \
     HF_HOME=/home/user/.cache/hf TORCH_HOME=/home/user/.cache/torch
 WORKDIR /home/user/app
 

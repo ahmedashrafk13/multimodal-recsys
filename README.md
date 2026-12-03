@@ -78,7 +78,7 @@ scores well on NDCG by recommending only best-sellers is visible.
 ## Experiments
 
 Every trainable model runs with 3 training seeds. Gaps between models are tested with a paired bootstrap over
-test users.
+test users that also resamples the training seeds, so its intervals cover training noise as well.
 
 1. **Model progression:** popularity, then iALS and co-visitation, then the two-tower model, then SASRec and
    BERT4Rec, then the full pipeline with re-ranking.
@@ -102,7 +102,8 @@ test users.
 ## Key findings
 
 Numbers are from the test window of Amazon Video Games: 10,912 test users and 25,612 products, mean ± standard
-deviation over 3 training seeds. Whether a gap is real is checked with a paired bootstrap over test users.
+deviation over 3 training seeds. Whether a gap is real is checked with a paired bootstrap over test users and
+training seeds.
 Full tables follow in [Results](#results).
 
 <picture>
@@ -115,9 +116,9 @@ Full tables follow in [Results](#results).
    (0.0116), the two-tower model (0.0113) and iALS (0.0074) all fall well short: test-window purchases follow
    trends such as new releases, which models trained on older data cannot see, and a random split would have
    hidden this. The LambdaMART re-ranker reaches 0.0238 ± 0.0009, above recent popularity in all 3 seeds, but
-   the 10% gap is not significant on its own (95% CI [−0.0006, +0.0039], p = 0.13). What is solid is the
-   learning-to-rank step: the re-ranker doubles NDCG over SASRec's ordering of the same candidate pool
-   (+97%, p < 0.001, 3 of 3 seeds).
+   the 10% gap is borderline: pooled over seeds and users its 95% interval is [−0.0001, +0.0044] (p = 0.06),
+   so it is likely real but not established at the 5% level. What is solid is the learning-to-rank step: the
+   re-ranker doubles NDCG over SASRec's ordering of the same candidate pool (+105%, p < 0.001, 3 of 3 seeds).
 2. **Streaming new events is worth more than any model change.** In the online replay of 393 days after the
    cutoff, the same trained models score HR@10 0.0198 when frozen and 0.0515 when user histories, item
    counters and the feature store keep updating: 2.6× higher. 43% of purchases in that window are of products
@@ -135,8 +136,9 @@ Full tables follow in [Results](#results).
    with 0.0248 on warm users. Every model encodes a user from their history alone, so no retraining is needed.
 4. **Image and text features probably help ranking a little, but it is not established.** Without the four
    multimodal features the re-ranker drops from 0.0238 to 0.0215 on average and loses in all 3 seeds, but
-   the per-seed gap ranges from 1% to 18%, and on seed 0 the bootstrap interval includes zero. In the
-   two-tower model, adding CLIP image features to ID + text changes nothing measurable.
+   the per-seed gap ranges from 1% to 18%, and the pooled interval just touches zero (+11%,
+   [−0.0001, +0.0048], p = 0.05). In the two-tower model, adding CLIP image features to ID + text changes
+   nothing measurable (+3%, p = 0.50).
 5. **For product search, CLIP's ViT is far stronger than a ResNet, even a fine-tuned one.** On 2,560 held-out
    products, zero-shot CLIP finds the right image from the text at R@10 0.916 (R@1 0.694). ResNet-50 reaches
    0.435 frozen and 0.496 after contrastively fine-tuning its last block. Fine-tuning helped (+14%) but
@@ -152,7 +154,7 @@ Full tables follow in [Results](#results).
 6. **Hard negatives did not help, even with false-negative filtering.** Negatives are mined from the model's
    own FAISS neighbours, skipping the 20 nearest, dropping anything in the user's own history and keeping
    half of each batch random. Retrieval recall@50 moves from 0.0566 ± 0.0007 to 0.0581 ± 0.0015, NDCG@10 is
-   identical (0.0117), and training takes 4.5× longer (18 vs 4 minutes).
+   identical (0.0117, p = 0.90), and training takes 4.5× longer (18 vs 4 minutes).
 7. **Only content features reach products the models never trained on.** ID-only models score exactly 0 on
    the 5,524 test targets that never appear in training. The text-only two-tower retrieves them best
    (recall@50 0.0178). Co-visitation (NDCG 0.0182) and recent popularity (0.0157) rank them better than the
@@ -161,12 +163,16 @@ Full tables follow in [Results](#results).
    0.0550 ± 0.0013). LinUCB (α = 0.5) gave up 3% (0.0532) in exchange for showing 51% more distinct products
    (484 vs 321). Exploration pays off when the ranker is systematically wrong about something it can learn
    online. Here it is already close to the best the simulator rewards for the slot it picks.
-9. **One set of logs is too noisy to judge policies that differ by a few percent.** For policies close to the
-   logging policy (effective sample size 1,500–1,750), all four estimators overshoot the true value by
-   16–24% together. Propensities are exact, so IPS is unbiased by construction; the shared error comes from
-   the one random draw of about 270 clicks they all read. For LinUCB the effective sample size falls to 36:
-   IPS, SNIPS and DR miss by 34–44%, and only the direct method stays close (1.9%). The error does not fall
-   steadily as the logging policy explores more, another sign that single-draw noise dominates.
+9. **Off-policy estimates are only as good as the overlap between policies.** Every estimate is repeated over
+   20 independent draws of logs, in each of the 3 seeds. For policies close to the logging policy (effective
+   sample size about 1,550–1,800), all four estimators are nearly unbiased (−2% to −3%), and a single draw is
+   typically off by 7–8%. LinUCB's choices diverge from the logging policy's by an amount that depends on what
+   each seed's LinUCB learned, and the effective sample size follows: 137, 224 and 16. At 137–224, a single
+   IPS, SNIPS or DR estimate is typically off by 17–22%; at 16, by 64–78%, and even the average over draws is
+   biased by 12–30%. The direct method, which does not reweight, stays within 6–7% in the first two cases and
+   19% in the third. How much the logging policy explores sets the error: logging that almost always shows the
+   ranker's top pick (softmax temperature 1) misses LinUCB by 27–91%, and once it explores enough
+   (temperature 10 and up) the error levels off at 15–26%.
 10. **HNSW search is what makes retrieval cheap at scale.** At 1M items, HNSW answers in 0.31 ms at the
     median, about 70× faster than exact search (21 ms), with 95.4% recall; the cost is a 224-second index
     build. IVF is 1.3 ms at 98.3% recall and builds in under 2 seconds. End to end, `/recommend` takes 30 ms at
@@ -199,19 +205,19 @@ _Dataset: `amazon_video_games`. Every metric is over the full catalogue that exi
 
 ### Which differences are real?
 
-Paired bootstrap over the test users (2,000 resamples, seed 0): NDCG@10 of the first model minus the second, with its 95% interval. "Seeds" counts the training seeds in which the first model scored higher. A difference counts as significant only when the interval excludes zero.
+Paired bootstrap over the test users: mean NDCG@10 of the first model minus the second, with its 95% interval. Each of the 2,000 resamples first draws training seeds with replacement from the 3 available (the same draw for both models when they share seeds) and averages every user's score over them, then resamples the test users, so the interval covers training noise as well as user sampling. Deterministic baselines have a single run. "Seeds" counts the training seeds in which the first model scored higher. A difference counts as significant only when the interval excludes zero.
 
 | Comparison | Δ NDCG@10 | 95% CI | p | Seeds | Significant |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Full pipeline vs recent popularity | +0.0017 (+8%) | [-0.0006, +0.0039] | 0.128 | 1/1 | no |
-| Full pipeline vs SASRec alone | +0.0115 (+97%) | [+0.0095, +0.0135] | <0.001 | 3/3 | yes |
-| Re-ranker vs SASRec order of the same pool | +0.0115 (+97%) | [+0.0095, +0.0135] | <0.001 | 3/3 | yes |
-| Multimodal features in the re-ranker | +0.0002 (+1%) | [-0.0015, +0.0020] | 0.787 | 3/3 | no |
-| Co-visitation features in the re-ranker | -0.0004 (-2%) | [-0.0019, +0.0010] | 0.548 | 2/3 | no |
-| Hard vs random negatives (two-tower) | -0.0005 (-4%) | [-0.0015, +0.0004] | 0.326 | 2/3 | no |
-| Image features in the two-tower | -0.0006 (-5%) | [-0.0015, +0.0002] | 0.184 | 2/3 | no |
-| SASRec vs BERT4Rec | -0.0011 (-8%) | [-0.0025, +0.0004] | 0.144 | 0/3 | no |
-| SASRec: full-softmax CE vs original BCE | +0.0012 (+11%) | [-0.0004, +0.0028] | 0.139 | 3/3 | no |
+| Full pipeline vs recent popularity | +0.0022 (+10%) | [-0.0001, +0.0044] | 0.062 | 3/3 | no |
+| Full pipeline vs SASRec alone | +0.0122 (+105%) | [+0.0101, +0.0144] | <0.001 | 3/3 | yes |
+| Re-ranker vs SASRec order of the same pool | +0.0122 (+105%) | [+0.0101, +0.0144] | <0.001 | 3/3 | yes |
+| Multimodal features in the re-ranker | +0.0023 (+11%) | [-0.0001, +0.0048] | 0.054 | 3/3 | no |
+| Co-visitation features in the re-ranker | +0.0008 (+3%) | [-0.0010, +0.0028] | 0.379 | 2/3 | no |
+| Hard vs random negatives (two-tower) | +0.0001 (+0.5%) | [-0.0008, +0.0009] | 0.896 | 2/3 | no |
+| Image features in the two-tower | +0.0003 (+3%) | [-0.0007, +0.0015] | 0.502 | 2/3 | no |
+| SASRec vs BERT4Rec | -0.0010 (-8%) | [-0.0022, +0.0002] | 0.099 | 0/3 | no |
+| SASRec: full-softmax CE vs original BCE | +0.0016 (+16%) | [+0.0003, +0.0028] | 0.010 | 3/3 | yes |
 
 ### Result groups (NDCG@10)
 
@@ -308,23 +314,23 @@ Held-out gallery of 2,560 products the heads never trained on; each product's te
 
 ### Off-policy evaluation
 
-Logs were collected by a softmax logging policy (T=3) on half the requests; each target policy is scored from those logs only, then compared with its true value from the simulator (relative error in brackets).
+Each target policy is scored from 20 independent draws of logs collected by a softmax logging policy (T=3) on half the requests, and compared with its true value from the simulator. Each cell gives the estimator's bias (its mean over the draws minus the true value, relative to the true value) and, in brackets, the typical error of a single draw (mean absolute relative error). Effective sample size is the mean over draws. Training seed 0 is shown; the other seeds are in `results/amazon_video_games_bandit_s1.json` and `_s2`.
 
-| Target policy | True value | IPS | SNIPS | Direct method | Doubly robust | Effective sample size |
+| Target policy | True value | IPS bias (error) | SNIPS bias (error) | Direct method bias (error) | Doubly robust bias (error) | Effective sample size |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| greedy (no exploration) | 0.0544 | 0.0633 (16.4%) | 0.0649 (19.4%) | 0.0644 (18.5%) | 0.0648 (19.1%) | 1,509 |
-| eps-greedy ranker (eps=0.1) | 0.0540 | 0.0649 (20.3%) | 0.0669 (24.1%) | 0.0633 (17.3%) | 0.0667 (23.6%) | 1,755 |
-| LinUCB (alpha=0.1) [frozen] | 0.0555 | 0.0368 (33.8%) | 0.0355 (36.0%) | 0.0566 (1.9%) | 0.0313 (43.7%) | 36 |
+| greedy (no exploration) | 0.0544 | -2.4% (7.3%) | -2.5% (7.2%) | -2.2% (7.0%) | -2.5% (7.2%) | 1,552 |
+| eps-greedy ranker (eps=0.1) | 0.0540 | -3.0% (7.4%) | -3.1% (7.6%) | -2.6% (6.6%) | -3.2% (7.7%) | 1,794 |
+| LinUCB (alpha=0.1) [frozen] | 0.0555 | -5.2% (16.6%) | -6.1% (17.9%) | -2.8% (6.9%) | -7.1% (18.3%) | 137 |
 
-How much must the logging policy explore before LinUCB can be judged offline? The same LinUCB policy, evaluated from logs collected at increasing softmax temperature (higher = closer to uniform), with the click rate the logging policy itself earned:
+How much must the logging policy explore before LinUCB can be judged offline? The same LinUCB policy, evaluated from logs collected at increasing softmax temperature (higher = closer to uniform), with the click rate the logging policy itself earned. Errors are the typical relative error of one draw, averaged over 20 log draws:
 
 | Logging temperature | Logging CTR | Effective sample size | IPS error | SNIPS error | DR error | DM error |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.0502 | 9 | 32.7% | 29.2% | 28.9% | 24.2% |
-| 3 | 0.0500 | 207 | 18.1% | 33.3% | 25.9% | 13.0% |
-| 10 | 0.0477 | 335 | 1.5% | 7.5% | 6.0% | 0.6% |
-| 30 | 0.0486 | 294 | 24.5% | 33.2% | 31.2% | 6.0% |
-| 1000 | 0.0517 | 278 | 44.5% | 42.6% | 45.0% | 13.3% |
+| 1 | 0.0540 | 65 | 72.0% | 70.7% | 80.0% | 12.0% |
+| 3 | 0.0521 | 136 | 36.0% | 38.3% | 39.7% | 9.7% |
+| 10 | 0.0511 | 342 | 15.5% | 15.3% | 15.1% | 9.1% |
+| 30 | 0.0513 | 308 | 22.7% | 23.2% | 22.6% | 11.1% |
+| 1000 | 0.0508 | 280 | 23.8% | 23.0% | 23.2% | 11.9% |
 
 ### Serving: FAISS (d=64, 2,000 real user queries, CPU)
 
@@ -418,8 +424,7 @@ the Sherman–Morrison update. An end-to-end test runs every training stage, the
 - The Docker and Kafka setup has not been run on the development machine, which has no Docker. Locally the
   same code paths run through the in-process bus.
 - API latency is measured in-process through the ASGI stack on CPU, so it excludes network time.
-- Three training seeds and default hyperparameters, with no tuning sweep. The paired bootstrap runs on seed 0
-  only, and the online replay, image-encoder study and serving benchmarks are single runs.
-- Off-policy estimates come from one draw of logs. Finding 9 shows that this is too noisy to rank policies
-  that differ by a few percent; averaging over several log draws would fix it.
+- Three training seeds and default hyperparameters, with no tuning sweep. With 3 seeds the bootstrap's
+  seed-level resampling is coarse. The online replay, image-encoder study and serving benchmarks are single
+  runs.
 - One dataset. The MovieLens-25M loader is included but has not been run through the pipeline.

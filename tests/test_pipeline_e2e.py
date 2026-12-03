@@ -66,7 +66,7 @@ def run_env(tmp_path_factory):
         np.save(config.art_dir(DS, "content") / f"{k}.npy", v)
     args = argparse.Namespace(force=False, workers=4, workers_dl=0, cnn_epochs=1, max_minutes=0.3,
                               rank_val_requests=300, redo=False, fresh=False, bench_queries=200, bench_requests=30,
-                              bench_scale=3000, bench_search=False, seeds=[0], replay_points=60,
+                              bench_scale=3000, bench_search=False, seeds=[0], replay_points=60, ope_draws=3,
                               replay_batch_days=1)
     yield run, args, tmp
     mp.undo()

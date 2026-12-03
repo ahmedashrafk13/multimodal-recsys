@@ -422,25 +422,41 @@ def stage_bandit(a):
     fit, ev = ctx.take(perm[: ctx.R // 2]), ctx.take(perm[ctx.R // 2 :])
     lin = B.LinearBandit(dim, "ucb", alpha=0.1)
     B.run_policy(lin, fit, np.arange(fit.R), rng)
-    logs = B.log_data(B.SoftmaxRanker(3.0), ev, rng)
-    w = B.fit_reward_model(ev, logs)
+    # One draw of logs is a single noisy sample of clicks, so every estimate is repeated over a.ope_draws
+    # independent draws. Draw 0 comes from the shared rng, keeping the serving policy fitted below unchanged.
+    def draw_logs(logger, first_rng, base):
+        logs = [B.log_data(logger, ev, first_rng if k == 0 else np.random.default_rng([base, k]))
+                for k in range(a.ope_draws)]
+        return [(lg, B.fit_reward_model(ev, lg)) for lg in logs]
+
+    def ope_over_draws(pol, logs, truth):
+        per = [{**B.ope(pol, ev, lg, w), "logging_value": float(lg["r"].mean())} for lg, w in logs]
+        out = {"true": truth, "draws": len(per)}
+        for key in ("IPS", "SNIPS", "DM", "DR", "ess", "max_weight", "logging_value"):
+            v = np.array([p[key] for p in per])
+            out[key], out[key + "_sd"] = float(v.mean()), float(v.std(ddof=1)) if len(v) > 1 else 0.0
+            if key in ("IPS", "SNIPS", "DM", "DR"):
+                out[key + "_bias"] = float((v.mean() - truth) / truth)  # systematic error, as a fraction
+                out[key + "_mae"] = float(np.mean(np.abs(v - truth)) / truth)  # typical error of one draw
+        return out
+
     ope = {}
+    logs3 = draw_logs(B.SoftmaxRanker(3.0), rng, 100)  # every target policy is judged on the same draws
     for pol in (B.Greedy(), B.EpsGreedyRanker(0.1), lin.frozen()):
-        ope[pol.name] = {"true": B.true_value(pol, ev), **B.ope(pol, ev, logs, w)}
-        e = ope[pol.name]
-        log(f"  OPE {pol.name:<34} true {e['true']:.4f}  IPS {e['IPS']:.4f}  SNIPS {e['SNIPS']:.4f}  "
-            f"DM {e['DM']:.4f}  DR {e['DR']:.4f}")
+        e = ope[pol.name] = ope_over_draws(pol, logs3, B.true_value(pol, ev))
+        log(f"  OPE {pol.name:<34} true {e['true']:.4f}  over {e['draws']} log draws: "
+            + "  ".join(f"{k} bias {e[k + '_bias']:+.1%} err {e[k + '_mae']:.1%}"
+                        for k in ("IPS", "SNIPS", "DM", "DR")))
     # how much exploration must the *logging* policy do before the target policy can be judged offline?
     # a softmax over the ranker's order with temperature T: low T ~ the ranker itself, high T ~ uniform.
     sweep = []
     target = lin.frozen()
     truth = B.true_value(target, ev)
-    for T in (1.0, 3.0, 10.0, 30.0, 1000.0):
-        lg = B.log_data(B.SoftmaxRanker(T), ev, np.random.default_rng(1))
-        e = B.ope(target, ev, lg, B.fit_reward_model(ev, lg))
-        sweep.append({"temperature": T, "logging_value": float(lg["r"].mean()), "true": truth, **e})
-        log(f"  OPE vs logging T={T:<6g} ESS {e['ess']:8.0f}  DR err {abs(e['DR'] - truth) / truth:6.1%}  "
-            f"IPS err {abs(e['IPS'] - truth) / truth:6.1%}")
+    for j, T in enumerate((1.0, 3.0, 10.0, 30.0, 1000.0)):
+        e = ope_over_draws(target, draw_logs(B.SoftmaxRanker(T), np.random.default_rng(1), 200 + j), truth)
+        sweep.append({"temperature": T, **e})
+        log(f"  OPE vs logging T={T:<6g} ESS {e['ess']:8.0f}  DR err {e['DR_mae']:6.1%}  IPS err {e['IPS_mae']:6.1%}"
+            f"  DM err {e['DM_mae']:6.1%}")
     (RESULTS / f"{DS}_bandit{sfx()}.json").write_text(json.dumps(
         {"contexts": {"requests": ctx.R, "arms": N, "dim": dim, "ranker_top1_ctr": float(ctx.p[:, 0].mean()),
                       "oracle_ctr": float(ctx.p.max(1).mean())}, "ab_test": ab, "ope": ope,
@@ -643,6 +659,7 @@ def main():
     p.add_argument("--rank-val-requests", type=int, default=12000)
     p.add_argument("--seeds", type=int, nargs="+", default=[0],
                    help="training seeds; the trainable stages (" + ", ".join(SEEDED) + ") run once per seed")
+    p.add_argument("--ope-draws", type=int, default=20, help="independent log draws per off-policy estimate")
     p.add_argument("--replay-points", type=int, default=4000, help="post-cutoff events scored in the replay")
     p.add_argument("--replay-batch-days", type=int, default=1, help="batch refresh period in the replay")
     p.add_argument("--bench-queries", type=int, default=2000, help="FAISS benchmark queries (test-user vectors)")
