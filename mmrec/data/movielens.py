@@ -12,11 +12,11 @@ URL = "https://files.grouplens.org/datasets/movielens/ml-25m.zip"
 
 
 def _open(raw_dir: Path, name: str):
+    """Read from the official zip when present (it is the checksummed source); else an extracted copy."""
     z = raw_dir / "ml-25m.zip"
-    extracted = raw_dir / "ml-25m" / name
-    if extracted.exists():
-        return open(extracted, "rb")
-    return zipfile.ZipFile(z).open(f"ml-25m/{name}")
+    if z.exists():
+        return zipfile.ZipFile(z).open(f"ml-25m/{name}")
+    return open(raw_dir / "ml-25m" / name, "rb")
 
 
 def load_ratings(raw_dir: Path | None = None, min_rating: float = 0.0) -> pd.DataFrame:

@@ -1,0 +1,10 @@
+{
+  "test_requests": 262,
+  "test_targets": 33038,
+  "unavailable_targets": 7062,
+  "window_days": 248.9690625,
+  "products_launched_after_cutoff": 6251,
+  "n_items": 38337,
+  "train_interactions": 649484,
+  "n_users": 4876
+}

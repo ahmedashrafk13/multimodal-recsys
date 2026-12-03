@@ -88,7 +88,7 @@ def record(name: str, stage: str, res: dict, extra: dict | None = None) -> None:
     drop_results([name])
     save_result(results_path(), name, stage, res, {"seed": SEED, **(extra or {})})
     if "_per_request" in res:  # per-request metrics for bootstrap CIs / paired tests (scripts/report.py)
-        d = RESULTS / "per_request"
+        d = RESULTS / "per_request" / DS  # one folder per dataset: seed-0 names would collide
         d.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(d / f"{slug(name)}{sfx()}.npz", **res["_per_request"])
     if "all" in res:
@@ -107,13 +107,22 @@ def evaluate_scorer(name: str, scorer, bundle, item_emb=None, extra=None) -> dic
 
 # ---------------------------------------------------------------------------------------------- stages
 def stage_prepare(a):
-    from mmrec.data import amazon
+    from mmrec.data import amazon, movielens
     from mmrec.data.bundle import prepare
 
     log("loading ratings")
-    r = amazon.load_ratings("Video_Games")
+    if DS == "movielens":
+        r = movielens.load_ratings()
+        log(f"  full MovieLens-25M: {len(r):,} ratings, {r.uid.nunique():,} users")
+        users = np.sort(r.uid.unique())
+        keep = np.random.default_rng(0).choice(users, int(a.ml_user_frac * len(users)), replace=False)
+        r = r[r.uid.isin(keep)]
+        log(f"  random {a.ml_user_frac:.0%} of users (seed 0), every rating they made")
+    else:
+        r = amazon.load_ratings("Video_Games")
     log(f"  {len(r):,} ratings, {r.uid.nunique():,} users, {r.asin.nunique():,} items")
-    meta = amazon.load_meta("Video_Games", set(r.asin.unique()))
+    meta = (movielens.load_meta if DS == "movielens" else lambda k: amazon.load_meta("Video_Games", k))(
+        set(r.asin.unique()))
     log(f"  metadata for {len(meta):,} items, {meta.image_url.notna().sum():,} with an image url")
     info = prepare(DS, r, meta, q_val=0.90, q_test=0.95)
     log(json.dumps(info, indent=2))
@@ -125,6 +134,9 @@ def stage_images(a):
 
     b = Bundle(DS)
     items = [(int(i), u) for i, u in zip(b.items.item, b.items.image_url) if isinstance(u, str)]
+    if not items:
+        log("no image urls in this dataset: nothing to download")
+        return
     log(f"downloading {len(items):,} images")
     log(download_images(items, IMG_DIR, workers=a.workers))
 
@@ -148,6 +160,14 @@ def stage_content(a):
 
     log("MiniLM text embeddings")
     text = cached("text", lambda: E.encode_text_minilm(b.items.text.tolist(), dev))
+    if not b.items.image_url.notna().any():  # behaviour-and-text dataset (MovieLens): no image side at all
+        log("no product images: image features are zero and the CNN vs ViT study is skipped")
+        np.save(out / "clip_img.npy", np.zeros((n, 512), np.float32))
+        np.save(out / "has_image.npy", np.zeros(n, bool))
+        cached("clip_txt", lambda: E.encode_clip_text(b.items.title.fillna("").str[:200].tolist(), dev))
+        np.save(out / "cnn_img.npy", np.zeros((n, 256), np.float32))
+        np.save(out / "cnn_txt.npy", np.zeros((n, 256), np.float32))
+        return
     log("CLIP image embeddings")
     if not (out / "clip_img.npy").exists() or a.force:
         ci, has = E.encode_clip_images(n, IMG_DIR, dev, workers=a.workers_dl)
@@ -274,6 +294,10 @@ TT_VARIANTS = [
     ("id_text_img", "Two-tower: ID + text + image", ["text", "clip_img"], True, "random"),
     ("id_text_img_hard", "Two-tower: ID + text + image, hard negatives", ["text", "clip_img"], True, "hard"),
 ]
+TT_VARIANTS_NO_IMAGES = [  # datasets without images: the image rows would only repeat ID + text
+    *[v for v in TT_VARIANTS if "clip_img" not in v[2]],
+    ("id_text_hard", "Two-tower: ID + text, hard negatives", ["text"], True, "hard"),
+]
 
 
 def stage_twotower(a):
@@ -288,7 +312,8 @@ def stage_twotower(a):
     freq = np.bincount(b.train.item, minlength=b.n_items)
     d = art_dir(DS, "models")
     best = (-1.0, None)
-    for tag, name, feats, use_id, neg in TT_VARIANTS:
+    variants = TT_VARIANTS if content["has_image"].any() else TT_VARIANTS_NO_IMAGES
+    for tag, name, feats, use_id, neg in variants:
         seed_everything(SEED)
         kwargs = dict(d=64, d_id=64, max_len=50, use_id=use_id, id_dropout=0.1, dropout=0.1, tau=0.05)
         m = TwoTower(b.n_items, {k: content[k] for k in feats}, b.train_item_mask, **kwargs).to(dev)
@@ -324,6 +349,62 @@ def _ranker_inputs():
     return b, content, tt, sas, side, store, Popularity(b, 30), item_features_asof
 
 
+CAND_KW = dict(k_tt=150, k_sas=100, k_cv=100, k_pop=200)  # candidates per source, as served
+
+
+def tuning_path():
+    return RESULTS / f"{DS}_ranker_tuning.json"
+
+
+def stage_tune(a):
+    """LambdaMART settings chosen by k-fold cross-validation over validation requests only (seed-0 models).
+
+    Each configuration trains on k-1 folds (with its own inner split for early stopping) and is scored by
+    NDCG@10 over the candidates of the held-out fold. The test window is never touched; `rank` then trains
+    every seed and ablation with the winner."""
+    from mmrec.models.covisit import CoVisit
+    from mmrec.rank.reranker import build_candidates, candidate_ndcg, take_requests, to_matrix, train_ranker
+    from mmrec.train import val_subset
+
+    b, content, tt, sas, side, store, pop, asof = _ranker_inputs()
+    es_v = val_subset(b, a.rank_val_requests, seed=0)
+    co_v = CoVisit(b.n_items).fit(b.inter, es_v.cutoff)
+    cv = build_candidates(es_v, tt.scorer, sas.scorer, co_v.scorer, pop.scores(es_v.cutoff).numpy(),
+                          asof(store, b.n_items, es_v.cutoff), side, **CAND_KW)
+    pos = np.unique(cv["req"][cv["label"] > 0])
+    rng = np.random.default_rng(0)
+    folds = np.array_split(rng.permutation(pos), a.tune_folds)
+    grid = {"num_leaves": [15, 31, 63, 127], "min_data_in_leaf": [20, 50, 100, 200],
+            "learning_rate": [0.02, 0.05, 0.1], "feature_fraction": [0.6, 0.8, 1.0],
+            "lambdarank_truncation_level": [10, 20, 30, 50], "lambda_l2": [0.0, 1.0, 10.0],
+            "objective": ["lambdarank", "rank_xendcg"]}
+    configs = [{}]  # the untuned defaults first, as the reference
+    while len(configs) < a.tune_configs + 1:
+        c = {k: v[int(rng.integers(len(v)))] for k, v in grid.items()}
+        if c not in configs:
+            configs.append(c)
+    log(f"tuning the re-ranker: {len(configs)} settings x {a.tune_folds} folds over {len(pos):,} validation "
+        f"requests with a positive candidate")
+    rows = []
+    for i, params in enumerate(configs):
+        t0, scores, iters = time.time(), [], []
+        for f, held in enumerate(folds):
+            train = take_requests(cv, np.concatenate([x for g, x in enumerate(folds) if g != f]))
+            model = train_ranker(train, seed=f, params=params, log=lambda *_: None)
+            hold = take_requests(cv, held)
+            scores.append(candidate_ndcg(hold, model.predict(to_matrix(hold))))
+            iters.append(model.best_iteration)
+        rows.append({"params": params, "fold_ndcg@10": scores, "mean": float(np.mean(scores)),
+                     "sd": float(np.std(scores, ddof=1)) if len(scores) > 1 else 0.0, "best_iters": iters})
+        log(f"  [{i:2d}] cv ndcg@10 {rows[-1]['mean']:.4f} ± {rows[-1]['sd']:.4f}  ({time.time() - t0:.0f}s)  "
+            f"{params or 'defaults'}")
+    best = max(range(len(rows)), key=lambda j: rows[j]["mean"])
+    log(f"best setting [{best}]: cv ndcg@10 {rows[best]['mean']:.4f} vs defaults {rows[0]['mean']:.4f}")
+    RESULTS.mkdir(exist_ok=True)
+    tuning_path().write_text(json.dumps({"folds": a.tune_folds, "requests": int(len(pos)), "configs": rows,
+                                         "best_index": best, "best_params": rows[best]["params"]}, indent=2))
+
+
 def stage_rank(a):
     from mmrec.eval.evaluate import evaluate_topk
     from mmrec.models.covisit import CoVisit
@@ -331,7 +412,9 @@ def stage_rank(a):
     from mmrec.train import val_subset
 
     b, content, tt, sas, side, store, pop, asof = _ranker_inputs()
-    kw = dict(k_tt=150, k_sas=100, k_cv=100, k_pop=200)
+    kw = CAND_KW
+    params = json.loads(tuning_path().read_text())["best_params"] if tuning_path().exists() else None
+    log(f"re-ranker settings: {params or 'defaults'}" + (" (from the tune stage)" if params is not None else ""))
     es_v = val_subset(b, a.rank_val_requests, seed=SEED)
     es_t = b.eval_set("test")
     log(f"candidates: val {len(es_v):,} requests, test {len(es_t):,} requests")
@@ -352,7 +435,7 @@ def stage_rank(a):
         "LightGBM re-ranker (no co-visitation features)": [f for f in FEATURES if f not in ("cv_score", "cv_rank")],
     }
     for name, feats in ablations.items():
-        ranker = train_ranker(_mask_features(cv, feats), seed=SEED, log=log)
+        ranker = train_ranker(_mask_features(cv, feats), seed=SEED, params=params, log=log)
         scores = ranker.predict(to_matrix(_mask_features(ct, feats)))
         top = rank_topk(ct, scores, len(es_t), K=100)
         res = evaluate_topk(top, es_t, b, item_emb=content["text"])
@@ -572,6 +655,10 @@ def stage_serving(a):
     (RESULTS / f"{DS}_serving.json").write_text(json.dumps(out, indent=2))
 
 
+REPLAY_COLS = ["ts", "new_launch", "history_len", "pop_hr@10", "pop_ndcg@10", "pop_mrr@10", "full_hr@10",
+               "full_ndcg@10", "full_mrr@10"]
+
+
 def stage_replay(a):
     """Online replay: stream every post-cutoff event, in time order, through the serving Recommender and score
     its live top-10 for that user just before each sampled event happens (leave-next-out, one target).
@@ -637,6 +724,9 @@ def stage_replay(a):
             res[sys_name]["n_by_month"] = [int((month == k).sum()) for k in range(month.max() + 1)
                                            if (month == k).any()]
         out["modes"][mode] = {"seconds": round(time.time() - t0, 1), "results": res}
+        # per-event rows for the confidence intervals and paired tests in the report (same events in both modes)
+        (RESULTS / "per_request" / DS).mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(RESULTS / "per_request" / DS / f"replay_{mode}.npz", R=R, columns=np.array(REPLAY_COLS))
         for sys_name, r in res.items():
             log(f"  {mode:<9} {sys_name:<36} HR@10 {r['all']['hr@10']:.4f}  NDCG@10 {r['all']['ndcg@10']:.4f}  "
                 f"new launches HR@10 {r['new launches']['hr@10'] or 0:.4f}")
@@ -644,8 +734,8 @@ def stage_replay(a):
     (RESULTS / f"{DS}_replay.json").write_text(json.dumps(out, indent=2))
 
 
-STAGES = ["prepare", "images", "content", "baselines", "sequential", "twotower", "rank", "bandit", "serving",
-          "replay"]
+STAGES = ["prepare", "images", "content", "baselines", "sequential", "twotower", "tune", "rank", "bandit",
+          "serving", "replay"]
 
 
 def main():
@@ -659,6 +749,10 @@ def main():
     p.add_argument("--rank-val-requests", type=int, default=12000)
     p.add_argument("--seeds", type=int, nargs="+", default=[0],
                    help="training seeds; the trainable stages (" + ", ".join(SEEDED) + ") run once per seed")
+    p.add_argument("--dataset", default="amazon_video_games", choices=["amazon_video_games", "movielens"])
+    p.add_argument("--ml-user-frac", type=float, default=0.06, help="MovieLens: share of users sampled (seed 0)")
+    p.add_argument("--tune-configs", type=int, default=16, help="random LambdaMART settings tried by `tune`")
+    p.add_argument("--tune-folds", type=int, default=3, help="cross-validation folds over validation requests")
     p.add_argument("--ope-draws", type=int, default=20, help="independent log draws per off-policy estimate")
     p.add_argument("--replay-points", type=int, default=4000, help="post-cutoff events scored in the replay")
     p.add_argument("--replay-batch-days", type=int, default=1, help="batch refresh period in the replay")
@@ -669,6 +763,10 @@ def main():
     p.add_argument("--redo", action="store_true", help="re-run stages already marked done")
     p.add_argument("--fresh", action="store_true", help="discard per-epoch training checkpoints")
     a = p.parse_args()
+    global DS, IMG_DIR
+    DS, IMG_DIR = a.dataset, DATA / "images" / a.dataset
+    if DS != "amazon_video_games":
+        a.bench_search = False  # text/photo search needs product images
     seed_everything(0)
     log(f"device: {device()}")
     if a.fresh:

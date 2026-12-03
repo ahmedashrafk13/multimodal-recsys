@@ -266,3 +266,16 @@ def test_covisit_ignores_events_at_or_after_cutoff(bundle):
     assert (a.C != b.C).nnz == 0
     s = a.score_hists([np.array([1, 2, 3]), np.zeros(0, np.int64)])
     assert s.shape == (2, bundle.n_items) and (s[1] == 0).all()
+
+
+def test_candidate_ndcg_matches_hand_computed():
+    from mmrec.rank.reranker import candidate_ndcg, take_requests
+
+    # request 0: positives ranked 1st and 3rd of 3; request 1: one positive ranked 2nd; request 2: no positive
+    c = {"req": np.array([0, 0, 0, 1, 1, 2, 2]), "item": np.arange(7),
+         "label": np.array([1, 0, 1, 0, 1, 0, 0], np.float32)}
+    s = np.array([0.9, 0.5, 0.1, 0.8, 0.2, 0.5, 0.4])
+    r0 = (1 + 1 / np.log2(4)) / (1 + 1 / np.log2(3))
+    r1 = (1 / np.log2(3)) / 1.0
+    assert np.isclose(candidate_ndcg(c, s), (r0 + r1) / 2)  # request 2 carries no signal and is skipped
+    assert np.isclose(candidate_ndcg(take_requests(c, np.array([1])), s[c["req"] == 1]), r1)

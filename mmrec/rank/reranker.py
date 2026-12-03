@@ -168,6 +168,30 @@ def to_matrix(c: dict) -> np.ndarray:
     return np.stack([c[f] for f in FEATURES], 1)
 
 
+def take_requests(c: dict, reqs: np.ndarray) -> dict:
+    """The candidate rows of the given requests (every value of `c` is a per-candidate array)."""
+    m = np.isin(c["req"], reqs)
+    return {k: v[m] for k, v in c.items()}
+
+
+def candidate_ndcg(c: dict, scores: np.ndarray, k: int = 10) -> float:
+    """Mean NDCG@k over the requests in `c` that have a positive candidate, ranking each request's candidates
+    by `scores`. Used to compare re-ranker settings on validation folds; the ideal DCG counts only positives
+    present in the pool, so this measures ordering quality, not retrieval."""
+    order = np.lexsort((-scores, c["req"]))
+    req, lab = c["req"][order], c["label"][order]
+    starts = np.flatnonzero(np.r_[True, req[1:] != req[:-1]])
+    ends = np.r_[starts[1:], len(req)]
+    disc = 1.0 / np.log2(np.arange(2, k + 2))
+    out = []
+    for s, e in zip(starts, ends):
+        y = lab[s:e]
+        n_pos = int((y > 0).sum())
+        if n_pos:
+            out.append(float((y[:k] * disc[: min(k, e - s)]).sum() / disc[: min(k, n_pos)].sum()))
+    return float(np.mean(out)) if out else 0.0
+
+
 def train_ranker(c: dict, *, val_frac: float = 0.15, seed: int = 0, params: dict | None = None, log=print):
     import lightgbm as lgb
 

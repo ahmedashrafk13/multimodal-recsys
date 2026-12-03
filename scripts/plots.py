@@ -100,7 +100,7 @@ def progression(rep, d, mode):
                         ("pipeline", "Full pipeline"))], loc="lower right", frameon=False, fontsize=9,
               labelcolor=t["text"])
     n_seeds = max(len(v) for v in vals)
-    _title(fig, ax, t, "Recent popularity beats every single model; the full pipeline edges past it",
+    _title(fig, ax, t, "Recent popularity beats every single model; only the full pipeline beats it",
            f"Amazon Video Games, {d['protocol']['test_requests']:,} test users"
            + (f"; mean ± sd over {n_seeds} training seeds" if n_seeds > 1 else "") if d.get("protocol") else "")
     _save(fig, "progression", mode)

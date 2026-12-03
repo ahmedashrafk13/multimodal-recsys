@@ -3,7 +3,7 @@
     python scripts/report.py                 # default dataset amazon_video_games
     python scripts/report.py --dataset synth
 
-Reads results/<ds>.jsonl (one record per model and training seed), results/per_request/*.npz (per-request
+Reads results/<ds>.jsonl (one record per model and training seed), results/per_request/<ds>/*.npz (per-request
 metrics for the paired bootstrap tests), <ds>_search.json (CNN vs ViT), <ds>_bandit.json (A/B simulation and
 off-policy evaluation), <ds>_serving.json (FAISS and API latency) and <ds>_replay.json (online replay).
 Missing files are skipped, so it can be run after any subset of stages.
@@ -23,6 +23,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 START, END = "<!-- RESULTS:START -->", "<!-- RESULTS:END -->"
+PRIMARY = "amazon_video_games"  # owns RESULTS.md and the README results block
 
 # the model progression, in the order the README discusses it
 PROGRESSION = [
@@ -51,6 +52,8 @@ COMPARISONS = [
      "LightGBM re-ranker (no co-visitation features)"),
     ("Hard vs random negatives (two-tower)", "Two-tower: ID + text + image, hard negatives",
      "Two-tower: ID + text + image"),
+    ("Hard vs random negatives (two-tower, no images)", "Two-tower: ID + text, hard negatives",
+     "Two-tower: ID + text"),
     ("Image features in the two-tower", "Two-tower: ID + text + image", "Two-tower: ID + text"),
     ("SASRec vs BERT4Rec", "SASRec (full softmax CE)", "BERT4Rec"),
     ("SASRec: full-softmax CE vs original BCE", "SASRec (full softmax CE)", "SASRec (BCE, original paper)"),
@@ -89,6 +92,8 @@ def _bold_best(rows: list[list], cols: list[int], lower_better: set[int] = froze
     def val(c):
         if isinstance(c, Cell):
             return c.mean
+        if "(n=" in str(c):  # too few events to call a winner
+            return None
         try:
             return float(str(c).split()[0])
         except ValueError:
@@ -103,6 +108,12 @@ def _bold_best(rows: list[list], cols: list[int], lower_better: set[int] = froze
             if val(r[c]) is not None and abs(val(r[c]) - best) < 1e-12:
                 r[c] = f"**{r[c]}**"
     return rows
+
+
+# per-dataset wording: Amazon events are purchases of products, MovieLens events are ratings of movies
+NOUNS = {"movielens": {"events": "ratings", "items": "movies", "new": "movies first rated", "act": "rate"}}
+DEFAULT_NOUNS = {"events": "purchases", "items": "products", "new": "products launched", "act": "buy"}
+SMALL_N = 50
 
 
 def _pct(x: float) -> str:
@@ -149,7 +160,7 @@ def paired_bootstrap(a: np.ndarray, b: np.ndarray, n_boot: int = 2000, seed: int
     for s in range(0, n_boot, 200):
         idx = rng.integers(0, len(d), (min(200, n_boot - s), len(d)), dtype=np.int32)
         boots[s : s + len(idx)] = d[idx].mean(1)
-    p = 2 * min((boots <= 0).mean(), (boots >= 0).mean())
+    p = min(1.0, 2 * min((boots <= 0).mean(), (boots >= 0).mean()))  # exact zeros sit in both tails
     return {"diff": float(d.mean()), "lo": float(np.percentile(boots, 2.5)), "hi": float(np.percentile(boots, 97.5)),
             "p": max(float(p), 1.0 / n_boot), "rel": float(d.mean() / max(b.mean(), 1e-12))}
 
@@ -171,7 +182,7 @@ def pooled_bootstrap(A: np.ndarray, B: np.ndarray, paired_seeds: bool, n_boot: i
         d = A[sa].mean(0) - B[sb].mean(0)
         boots[k] = d[rng.integers(0, n, n)].mean()
     diff = float(A.mean() - B.mean())
-    p = 2 * min((boots <= 0).mean(), (boots >= 0).mean())
+    p = min(1.0, 2 * min((boots <= 0).mean(), (boots >= 0).mean()))  # exact zeros sit in both tails
     return {"diff": diff, "lo": float(np.percentile(boots, 2.5)), "hi": float(np.percentile(boots, 97.5)),
             "p": max(float(p), 1.0 / n_boot), "rel": diff / max(float(B.mean()), 1e-12)}
 
@@ -219,6 +230,7 @@ def render(results: Path, ds: str) -> str:
     M = d["models"]
     seeds = sorted({s for v in M.values() for s in v})
     pr = protocol_stats(results, ds) or d["protocol"]
+    w = NOUNS.get(ds, DEFAULT_NOUNS)
     intro = (f"_Dataset: `{ds}`. Every metric is over the full catalogue that existed at the test cutoff (no "
              "sampled negatives), with items already in the user's history excluded. ")
     if len(seeds) > 1:
@@ -228,10 +240,11 @@ def render(results: Path, ds: str) -> str:
     if pr:
         tot = pr["test_targets"] + pr["unavailable_targets"]
         parts.append(
-            f"**Protocol.** {pr['test_requests']:,} test users and {pr['test_targets']:,} target purchases over a "
-            f"{pr['window_days']:.0f}-day window after the cutoff. Another {pr['unavailable_targets']:,} purchases "
-            f"({pr['unavailable_targets'] / max(tot, 1):.0%}) are of {pr['products_launched_after_cutoff']:,} "
-            "products launched after the cutoff. A snapshot taken at the cutoff cannot recommend those, so they "
+            f"**Protocol.** {pr['test_requests']:,} test users and {pr['test_targets']:,} target {w['events']} over "
+            f"a {pr['window_days']:.0f}-day window after the cutoff. Another {pr['unavailable_targets']:,} "
+            f"{w['events']} ({pr['unavailable_targets'] / max(tot, 1):.0%}) are of "
+            f"{pr['products_launched_after_cutoff']:,} {w['new']} after the cutoff. A snapshot taken at the "
+            "cutoff cannot recommend those, so they "
             "are left out of the static evaluation and scored by the online replay below.")
 
     # ---------------------------------------------------------------- 1. progression
@@ -245,7 +258,7 @@ def render(results: Path, ds: str) -> str:
             _bold_best(rows, [1, 2, 3, 4, 5])))
 
     # ---------------------------------------------------------------- 2. significance
-    pdir = results / "per_request"
+    pdir = results / "per_request" / ds
     sig = []
     n_seeds_max = 1
     for label, a, b in COMPARISONS:
@@ -337,8 +350,8 @@ def render(results: Path, ds: str) -> str:
         for mode in ("static", "streaming"):
             for sys_name, r in rp["modes"][mode]["results"].items():
                 def g(k, m="hr@10", r=r):
-                    v = r[k][m]
-                    return "–" if v is None else f"{v:.4f}"
+                    v, n = r[k][m], r[k].get("n", SMALL_N)
+                    return "–" if v is None else f"{v:.4f}" + (f" (n={n})" if n < SMALL_N else "")
 
                 rows.append([sys_name, "frozen at cutoff" if mode == "static" else "streaming + daily batch",
                              g("all"), g("all", "ndcg@10"), g("existing products"), g("new launches"),
@@ -347,13 +360,43 @@ def render(results: Path, ds: str) -> str:
             "### Online replay: what the stream is worth\n\n"
             f"All {rp['events']:,} post-cutoff events ({rp['days']:.0f} days) are streamed in time order through "
             f"the serving system. Before each of {rp['scored']:,} evenly spaced events, the system's live top-10 "
-            "for that user is checked for the item they are about to buy. Frozen: the system as trained, with no "
-            "new data. Streaming: every event updates user histories and item counters as it happens, new "
-            "products enter the catalogue with their first sale, and a nightly batch job re-materialises the "
+            f"for that user is checked for the item they are about to {w['act']}. Frozen: the system as trained, "
+            "with no new data. Streaming: every event updates user histories and item counters as it happens, new "
+            f"{w['items']} enter the catalogue with their first event, and a nightly batch job re-materialises the "
             "feature store and refits co-visitation. Both modes use the same trained models. "
-            f"{rp['new_launch_share']:.0%} of the events are on products launched after the cutoff.\n\n" + _table(
-                ["System", "Data flow", "HR@10", "NDCG@10", "HR@10 existing products", "HR@10 new launches",
-                 "HR@10 users with no history"], _bold_best(rows, [2, 3, 4, 5, 6]), "llrrrrr"))
+            f"{rp['new_launch_share']:.0%} of the events are on {w['new']} after the cutoff. Cells from fewer "
+            f"than {SMALL_N} events show their count and are not compared.\n\n" + _table(
+                ["System", "Data flow", "HR@10", "NDCG@10", f"HR@10 existing {w['items']}",
+                 f"HR@10 new {w['items']}", "HR@10 users with no history"],
+                _bold_best(rows, [2, 3, 4, 5, 6]), "llrrrrr"))
+        pr = {m: pdir / f"replay_{m}.npz" for m in ("static", "streaming")}
+        if all(f.exists() for f in pr.values()):
+            R = {m: np.load(f)["R"] for m, f in pr.items()}
+            if len(R["static"]) == len(R["streaming"]):
+                hr = {("static", "pop"): R["static"][:, 3], ("static", "full"): R["static"][:, 6],
+                      ("streaming", "pop"): R["streaming"][:, 3], ("streaming", "full"): R["streaming"][:, 6]}
+                rng = np.random.default_rng(0)
+                ci_rows = []
+                for (m, sysk), v in hr.items():
+                    boots = [v[rng.integers(0, len(v), len(v))].mean() for _ in range(2000)]
+                    ci_rows.append(["Full pipeline" if sysk == "full" else "Popularity (30-day, feature store)",
+                                    "frozen at cutoff" if m == "static" else "streaming + daily batch",
+                                    f"{v.mean():.4f}",
+                                    f"[{np.percentile(boots, 2.5):.4f}, {np.percentile(boots, 97.5):.4f}]"])
+                tests = [("Full pipeline: streaming vs frozen", hr[("streaming", "full")], hr[("static", "full")]),
+                         ("Streaming: full pipeline vs popularity", hr[("streaming", "full")],
+                          hr[("streaming", "pop")]),
+                         ("Frozen: full pipeline vs popularity", hr[("static", "full")], hr[("static", "pop")])]
+                trow = []
+                for label, x, y in tests:
+                    t = pooled_bootstrap(x[None], y[None], paired_seeds=True)
+                    trow.append([label, f"{t['diff']:+.4f} ({_pct(t['rel'])})", f"[{t['lo']:+.4f}, {t['hi']:+.4f}]",
+                                 "<0.001" if t["p"] <= 0.001 else f"{t['p']:.3f}",
+                                 "yes" if t["lo"] > 0 else ("worse" if t["hi"] < 0 else "no")])
+                parts.append(f"HR@10 with 95% bootstrap intervals over the {len(R['static']):,} scored events, and "
+                             "paired tests on the same events (seed-0 models, one replay):\n\n" +
+                             _table(["System", "Data flow", "HR@10", "95% CI"], ci_rows, "llrr") + "\n\n" +
+                             _table(["Comparison", "Δ HR@10", "95% CI", "p", "Significant"], trow, "lrrrl"))
 
     # ---------------------------------------------------------------- 8. image encoders
     s = d["search"]
@@ -403,8 +446,11 @@ def render(results: Path, ds: str) -> str:
                    "logging policy (T=3) on half the requests, and compared with its true value from the "
                    "simulator. Each cell gives the estimator's bias (its mean over the draws minus the true value, "
                    "relative to the true value) and, in brackets, the typical error of a single draw (mean "
-                   "absolute relative error). Effective sample size is the mean over draws. Training seed 0 is "
-                   f"shown; the other seeds are in `results/{ds}_bandit_s1.json` and `_s2`.")
+                   "absolute relative error). Effective sample size is the mean over draws.")
+            others = sorted(f.name for f in results.glob(f"{ds}_bandit_s*.json"))
+            if others:
+                how += (" Training seed 0 is shown; the other seeds are in " +
+                        ", ".join(f"`results/{n}`" for n in others) + ".")
             heads = ["Target policy", "True value", "IPS bias (error)", "SNIPS bias (error)",
                      "Direct method bias (error)", "Doubly robust bias (error)", "Effective sample size"]
         else:
@@ -460,10 +506,12 @@ def render(results: Path, ds: str) -> str:
 def write_report(results: Path, ds: str) -> Path:
     md = render(results, ds)
     results.mkdir(exist_ok=True)
-    out = results / "RESULTS.md"
-    out.write_text("# Results\n\n" + md, encoding="utf-8")
+    # the main dataset owns RESULTS.md and the README block; any other dataset gets its own file only
+    main = ds in (PRIMARY, "synth")
+    out = results / ("RESULTS.md" if main else f"RESULTS_{ds}.md")
+    out.write_text(f"# Results{'' if main else f': {ds}'}\n\n" + md, encoding="utf-8")
     readme = ROOT / "README.md"
-    if readme.exists() and ds != "synth":
+    if readme.exists() and ds == PRIMARY:
         t = readme.read_text(encoding="utf-8")
         if START in t and END in t:
             t = re.sub(re.escape(START) + ".*?" + re.escape(END), lambda _: f"{START}\n{md}{END}", t, flags=re.S)

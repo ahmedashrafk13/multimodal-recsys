@@ -67,7 +67,7 @@ def run_env(tmp_path_factory):
     args = argparse.Namespace(force=False, workers=4, workers_dl=0, cnn_epochs=1, max_minutes=0.3,
                               rank_val_requests=300, redo=False, fresh=False, bench_queries=200, bench_requests=30,
                               bench_scale=3000, bench_search=False, seeds=[0], replay_points=60, ope_draws=3,
-                              replay_batch_days=1)
+                              replay_batch_days=1, tune_configs=1, tune_folds=2)
     yield run, args, tmp
     mp.undo()
 
@@ -75,7 +75,7 @@ def run_env(tmp_path_factory):
 @pytest.fixture(scope="module")
 def trained(run_env):
     run, args, tmp = run_env
-    for s in ("baselines", "sequential", "twotower", "rank", "bandit", "serving", "replay"):
+    for s in ("baselines", "sequential", "twotower", "tune", "rank", "bandit", "serving", "replay"):
         getattr(run, f"stage_{s}")(args)
     return run_env
 
@@ -107,7 +107,7 @@ def test_runner_stages_write_every_result(trained):
     assert st["Full pipeline"]["all"]["n"] == sm["Full pipeline"]["all"]["n"] > 0
     if st["Full pipeline"]["new launches"]["n"]:
         assert st["Full pipeline"]["new launches"]["hr@10"] == 0.0, "a frozen system cannot show unlaunched items"
-    assert (tmp / "results" / "per_request" / "bert4rec.npz").exists()
+    assert (tmp / "results" / "per_request" / "synth" / "bert4rec.npz").exists()
 
 
 def test_report_renders_tables(trained):
