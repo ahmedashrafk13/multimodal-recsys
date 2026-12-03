@@ -1,0 +1,20 @@
+[project]
+name = "mmrec"
+version = "1.0.0"
+description = "Multimodal product search and sequential recommendation with bandit re-ranking"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = [".venv", "data", "artifacts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# B008: FastAPI's File()/Query() defaults are the framework idiom. B905: zip() over arrays of equal length
+# by construction; strict= would add noise, not safety.
+ignore = ["B008", "B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Callable
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -19,6 +19,8 @@ def topk_from_scorer(scorer: Scorer, es: EvalSet, n_items: int, K: int = 100, ba
     for s in range(0, len(es), batch):
         idx = np.arange(s, min(s + batch, len(es)))
         sc = scorer(es, idx).float()
+        if es.avail is not None:  # items launched after the cutoff cannot be recommended at the cutoff
+            sc[:, torch.as_tensor(~es.avail, device=sc.device)] = -torch.inf
         rows, cols = [], []
         for j, r in enumerate(idx):
             h = es.hist(r)
@@ -46,7 +48,8 @@ def evaluate_topk(
         res[g] = {"n": int(m.sum()), **accuracy(hits[m], n_tgt[m], ks)}
     # cold items: only targets the training data never contained; requests that have at least one
     cold = es.cold_item[es.tgt_items]
-    c_ptr = np.concatenate([[0], np.cumsum(np.add.reduceat(cold, es.tgt_ptr[:-1]) if len(cold) else [])]).astype(np.int64)
+    per_req = np.add.reduceat(cold, es.tgt_ptr[:-1]) if len(cold) else []
+    c_ptr = np.concatenate([[0], np.cumsum(per_req)]).astype(np.int64)
     c_n = np.diff(c_ptr)
     has = c_n > 0
     if has.any():
@@ -58,7 +61,19 @@ def evaluate_topk(
         res["cold_items"] = {"n": int(len(sel)), **accuracy(ch, c_n[sel], ks)}
     pop = bundle.item_counts(es.cutoff)
     res["beyond"] = beyond_accuracy(topk, bundle.n_items, pop, item_emb, k=10, n_users_pop=bundle.n_users)
+    res["_per_request"] = per_request(hits, n_tgt)
     return res
+
+
+def per_request(hits: np.ndarray, n_tgt: np.ndarray) -> dict[str, np.ndarray]:
+    """Per-request NDCG@10 / Recall@20 / HR@10, kept for bootstrap CIs and paired significance tests."""
+    disc = 1.0 / np.log2(np.arange(2, 12))
+    idcg = np.array([disc[: min(n, 10)].sum() for n in n_tgt])
+    return {
+        "ndcg@10": ((hits[:, :10] * disc).sum(1) / np.maximum(idcg, 1e-12)).astype(np.float32),
+        "recall@20": (hits[:, :20].sum(1) / np.maximum(n_tgt, 1)).astype(np.float32),
+        "hr@10": hits[:, :10].any(1).astype(np.float32),
+    }
 
 
 def fmt_row(name: str, res: dict, keys=("recall@20", "ndcg@10", "hr@10", "mrr@100")) -> str:
@@ -67,6 +82,7 @@ def fmt_row(name: str, res: dict, keys=("recall@20", "ndcg@10", "hr@10", "mrr@10
 
 
 def save_result(path, name: str, stage: str, res: dict, extra: dict | None = None) -> None:
-    rec = {"model": name, "stage": stage, **(extra or {}), "results": res}
+    rec = {"model": name, "stage": stage, **(extra or {}), "results": {k: v for k, v in res.items()
+                                                                       if not k.startswith("_")}}
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec) + "\n")

@@ -32,7 +32,8 @@ class ItemEncoder(nn.Module):
             nn.init.normal_(self.id_emb.weight, std=0.05)
         self.proj = nn.ModuleList(nn.Sequential(nn.Linear(c, d_id), nn.LayerNorm(d_id)) for c in content_dims)
         n_in = d_id * (int(use_id) + len(content_dims))
-        self.mlp = nn.Sequential(nn.Linear(n_in, 2 * d_out), nn.GELU(), nn.Dropout(dropout), nn.Linear(2 * d_out, d_out))
+        self.mlp = nn.Sequential(nn.Linear(n_in, 2 * d_out), nn.GELU(), nn.Dropout(dropout),
+                                 nn.Linear(2 * d_out, d_out))
 
     def forward(self, ids: torch.Tensor, feats: list[torch.Tensor], id_keep: torch.Tensor) -> torch.Tensor:
         parts = []
@@ -124,10 +125,17 @@ def make_pairs(seqs: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
     return si, pos
 
 
-def mine_hard(model: TwoTower, seqs, si, pos, n_extra: int, lo: int, hi: int, rng, batch: int = 4096) -> np.ndarray:
-    """For each training pair pick n_extra negatives among the current model's top-[lo, hi) items."""
+def mine_hard(model: TwoTower, seqs, si, pos, n_extra: int, lo: int, hi: int, rng, batch: int = 4096,
+              random_frac: float = 0.5) -> np.ndarray:
+    """For each training pair pick negatives among the current model's top-[lo, hi) items.
+
+    False-negative control: the nearest `lo` neighbours are skipped (on a small catalogue they are mostly
+    items the user would also buy), any item from the user's own sequence is replaced, and `random_frac`
+    of the negatives stay uniformly random so the model still sees the easy part of the distribution."""
     model.eval()
     V = model.all_items().cpu().numpy()
+    hi = min(hi, len(V))
+    lo = min(lo, hi - 1)
     idx = faiss_index.build_index(V, "flat")
     out = np.zeros((len(si), n_extra), np.int64)
     with torch.no_grad():
@@ -139,7 +147,11 @@ def mine_hard(model: TwoTower, seqs, si, pos, n_extra: int, lo: int, hi: int, rn
             tgt = np.array([seqs[a][b] for a, b in zip(si[sl], pos[sl])])
             pick = rng.integers(0, hi - lo, size=(len(cand), n_extra))
             neg = np.take_along_axis(cand, pick, 1)
-            clash = neg == tgt[:, None]
+            n_rand = int(round(random_frac * n_extra))
+            if n_rand:
+                neg[:, n_extra - n_rand :] = rng.integers(0, model.n_items, (len(neg), n_rand))
+            own = np.array([np.isin(row, seqs[a]) for row, a in zip(neg, si[sl])])
+            clash = (neg == tgt[:, None]) | own | (neg < 0)
             neg[clash] = rng.integers(0, model.n_items, clash.sum())
             out[sl] = neg
     model.train()
@@ -155,8 +167,8 @@ def train_two_tower(
     *,
     negatives: str = "random",  # "random" | "hard" | "none"
     n_extra: int = 8,
-    hard_lo: int = 10,
-    hard_hi: int = 200,
+    hard_lo: int = 20,
+    hard_hi: int = 300,
     hard_warmup: int = 1,
     epochs: int = 30,
     batch: int = 1024,
@@ -223,7 +235,8 @@ def train_two_tower(
         model.invalidate()
         v = quick_metric(model.scorer, val, model.n_items)
         hist.append({"epoch": ep, "loss": tot / nb, "val_ndcg@10": v, "hard": use_hard})
-        log(f"  ep {ep:3d} loss {tot / nb:.4f} val ndcg@10 {v:.4f}{' [hard]' if use_hard else ''} ({time.time() - t0:.0f}s)")
+        tag = " [hard]" if use_hard else ""
+        log(f"  ep {ep:3d} loss {tot / nb:.4f} val ndcg@10 {v:.4f}{tag} ({time.time() - t0:.0f}s)")
         if v > best:
             best, best_state, bad = v, copy.deepcopy(model.state_dict()), 0
         else:

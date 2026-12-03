@@ -10,8 +10,8 @@ older than the TTL). A training example therefore can never see a feature value 
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -52,7 +52,7 @@ class FeatureStore:
     odfvs: dict[str, OnDemandFeatureView] = field(default_factory=dict)
     online: dict[str, dict] = field(default_factory=dict)  # view -> {key: {feature: value, "_ts": ts}}
 
-    def apply(self, *objs) -> "FeatureStore":
+    def apply(self, *objs) -> FeatureStore:
         for o in objs:
             (self.odfvs if isinstance(o, OnDemandFeatureView) else self.views)[o.name] = o
         return self
@@ -137,7 +137,8 @@ class FeatureStore:
     def get_online_features(self, refs: list[str], keys: list, now: int) -> pd.DataFrame:
         """Serve features for `keys` from the online store; `now` plays the role of event_timestamp."""
         cols: dict[str, list] = {"event_timestamp": [now] * len(keys)}
-        todo = list(refs) + [i for r in refs if r.split(":", 1)[0] in self.odfvs for i in self.odfvs[r.split(":", 1)[0]].inputs]
+        odfv_inputs = [i for r in refs if (v := r.split(":", 1)[0]) in self.odfvs for i in self.odfvs[v].inputs]
+        todo = list(refs) + odfv_inputs
         for r in todo:
             v, f = r.split(":", 1)
             if v in self.odfvs or f in cols:

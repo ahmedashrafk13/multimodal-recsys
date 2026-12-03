@@ -72,7 +72,7 @@ class ALS:
         self.seed = seed
         self.Y: torch.Tensor | None = None
 
-    def fit(self, users: np.ndarray, items: np.ndarray, n_users: int) -> "ALS":
+    def fit(self, users: np.ndarray, items: np.ndarray, n_users: int) -> ALS:
         g = torch.Generator().manual_seed(self.seed)
         u = torch.tensor(users, device=self.dev)
         i = torch.tensor(items, device=self.dev)

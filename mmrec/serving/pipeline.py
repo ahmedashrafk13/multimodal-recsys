@@ -54,7 +54,10 @@ def load_seq(dataset: str, tag: str, n_items: int, device="cpu") -> SeqRec:
 
 class Recommender:
     def __init__(self, dataset: str, tt_tag: str = "best", now: int | None = None, device: str = "cpu",
-                 n_candidates=(150, 100, 50), with_search: bool = True):
+                 n_candidates=(150, 100, 100, 200), with_search: bool = True, warehouse=None):
+        """warehouse: the offline interaction log that daily batch jobs (`refresh_batch`) read from. Defaults to
+        the log before `now`; the replay evaluation passes the full log, and every read of it is filtered
+        to rows strictly before the batch time, so nothing from the future is visible."""
         t0 = time.time()
         self.b = b = Bundle(dataset)
         self.dataset, self.dev = dataset, device
@@ -71,10 +74,17 @@ class Recommender:
         import lightgbm as lgb
 
         self.ranker = lgb.Booster(model_file=str(art_dir(dataset, "models") / "ranker.txt"))
-        self.k_tt, self.k_sas, self.k_pop = n_candidates
+        self.k_tt, self.k_sas, self.k_cv, self.k_pop = n_candidates
         past = b.inter[b.inter.ts < self.now]
-        self.store = build_store(past)
+        self.warehouse = past if warehouse is None else warehouse
+        # catalogue = items launched before `now`; the stream adds new launches as their first event arrives
+        self.avail = b.available(self.now + 1).copy()
+        self.store = build_store(self.warehouse)
         self.store.materialize(self.now + 1, lags=(WEEK, MONTH))
+        from ..models.covisit import CoVisit
+
+        self.covisit = CoVisit(n).fit(self.warehouse, self.now + 1)
+        self.batch_time = self.now
         self.hist: dict[int, list] = defaultdict(list)
         for u, i, t in zip(past.user.to_numpy(), past.item.to_numpy(), past.ts.to_numpy()):
             self.hist[int(u)].append((int(i), int(t)))
@@ -109,8 +119,21 @@ class Recommender:
                 "cum_rating_sum": cur.get("cum_rating_sum", 0) + r,
                 "first_ts": cur.get("first_ts", ts) if cur else ts, "last_ts": ts,
             }])
+            self.avail[i] = True
             self.now = max(self.now, ts)
             self.events_applied += 1
+            self._pop_dirty = True
+
+    def refresh_batch(self, t: int) -> None:
+        """The daily batch job: re-materialise the online store (incl. the 7/30-day lagged snapshots) and refit
+        co-visitation from the warehouse as of `t`. Streamed pushes keep the latest counts fresh in between."""
+        from ..models.covisit import CoVisit
+
+        cv = CoVisit(self.b.n_items).fit(self.warehouse, t + 1)
+        with self.lock:
+            self.store.materialize(t + 1, lags=(WEEK, MONTH))
+            self.covisit = cv
+            self.batch_time = t
             self._pop_dirty = True
 
     def _item_features(self, cand: np.ndarray) -> dict[str, np.ndarray]:
@@ -125,8 +148,9 @@ class Recommender:
     def _pop(self) -> np.ndarray:
         if self._pop_dirty or self._pop_order is None:
             all_items = np.arange(self.b.n_items)
-            df = self.store.get_online_features(["item_derived:log_pop_7d"], all_items.tolist(), self.now)
-            self._pop_order = np.argsort(-np.nan_to_num(df["log_pop_7d"].to_numpy(), nan=0.0))
+            df = self.store.get_online_features(["item_derived:log_pop_30d"], all_items.tolist(), self.now)
+            pop = np.nan_to_num(df["log_pop_30d"].to_numpy(), nan=0.0)
+            self._pop_order = np.argsort(-np.where(self.avail, pop, -np.inf))
             self._pop_dirty = False
         return self._pop_order
 
@@ -138,31 +162,42 @@ class Recommender:
         with self.lock:
             h = list(self.hist.get(int(user), []))
             now = self.now
+            avail = self.avail.copy()
+            covisit = self.covisit
+            pop_order = self._pop()
         hist = np.array([x[0] for x in h], np.int64)
         hist_ts = np.array([x[1] for x in h], np.int64)
         seen = set(hist.tolist())
-        # stage 1: two-tower + FAISS
+        gone = ~avail
+        # stage 1: two-tower + FAISS (over-fetch, then drop seen items and items not launched yet)
         u = self.tt.users(self.tt.pad_hist([hist])).cpu().numpy()
-        _, ann = faiss_index.search(self.ann, u, self.k_tt + len(seen))
-        tt_c = [i for i in ann[0].tolist() if i >= 0 and i not in seen][: self.k_tt]
+        _, ann = faiss_index.search(self.ann, u, 2 * self.k_tt + len(seen))
+        tt_c = [i for i in ann[0].tolist() if i >= 0 and i not in seen and avail[i]][: self.k_tt]
         tt = (self.V @ u[0]).astype(np.float32)
+        tt[gone] = -np.inf
         T["retrieval_ms"] = (time.perf_counter() - t) * 1e3
-        # stage 2: SASRec
+        # stage 2: SASRec + item-to-item co-visitation + recent popularity
         t = time.perf_counter()
         x = torch.as_tensor(self.sas.infer_input(hist)[None], device=self.dev)
         sa = self.sas.logits(self.sas.last_hidden(x))[0].float().cpu().numpy()
+        cv = covisit.score_hists([hist])[0]
+        sa[gone] = -np.inf
+        cv[gone] = -np.inf
         if len(hist):
             tt[hist] = -np.inf
             sa[hist] = -np.inf
+            cv[hist] = -np.inf
         sa_c = np.argpartition(-sa, self.k_sas)[: self.k_sas].tolist()
-        pop_c = [i for i in self._pop()[: self.k_pop + len(seen)].tolist() if i not in seen][: self.k_pop]
-        cand = np.array(list(dict.fromkeys(tt_c + sa_c + pop_c)), np.int64)
-        tt_rank = _rank(tt)
-        sa_rank = _rank(sa)
+        cv_top = np.argpartition(-cv, self.k_cv)[: self.k_cv]
+        cv_c = cv_top[cv[cv_top] > 0].tolist()
+        pop_c = [i for i in pop_order[: self.k_pop + len(seen)].tolist() if i not in seen][: self.k_pop]
+        cand = np.array(list(dict.fromkeys(tt_c + sa_c + cv_c + pop_c)), np.int64)
+        tt_rank, sa_rank, cv_rank = _rank(tt), _rank(sa), _rank(cv)
         T["sequential_ms"] = (time.perf_counter() - t) * 1e3
         # stage 3: features + LambdaMART
         t = time.perf_counter()
-        f = featurize(cand, hist, hist_ts, now, tt, tt_rank, sa, sa_rank, self._item_features(cand), self.side)
+        f = featurize(cand, hist, hist_ts, now, tt, tt_rank, sa, sa_rank, cv, cv_rank, self._item_features(cand),
+                      self.side)
         X = np.stack([f[c] for c in FEATURES], 1)
         T["features_ms"] = (time.perf_counter() - t) * 1e3
         t = time.perf_counter()

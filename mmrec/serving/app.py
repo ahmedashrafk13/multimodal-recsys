@@ -105,8 +105,8 @@ async def search_image(file: UploadFile = File(...), k: int = Query(10, ge=1, le
     s = _search_or_404(encoder)
     try:
         img = Image.open(io.BytesIO(await file.read())).convert("RGB")
-    except Exception:
-        raise HTTPException(400, "not an image")
+    except Exception as err:
+        raise HTTPException(400, "not an image") from err
     hits = s.search(s.image_query(img, encoder), k, encoder)
     return {"encoder": encoder, "results": [rec().item_card(i, sc) for i, sc in hits]}
 

@@ -33,7 +33,7 @@ class Contexts:
     def N(self):
         return self.X.shape[1]
 
-    def take(self, idx) -> "Contexts":
+    def take(self, idx) -> Contexts:
         return Contexts(self.X[idx], self.p[idx], self.items[idx])
 
 
@@ -132,7 +132,7 @@ class LinearBandit(Policy):
         self.A_inv -= np.outer(Ax, Ax) / (1 + x @ Ax)
         self.b += r * x
 
-    def frozen(self) -> "LinearBandit":
+    def frozen(self) -> LinearBandit:
         f = LinearBandit(len(self.b), self.mode, self.alpha, self.eps)
         f.A_inv, f.b, f.learns = self.A_inv.copy(), self.b.copy(), False
         f.name = self.name + " [frozen]"

@@ -10,16 +10,17 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
 import pytest
+from conftest import N_CLUSTERS, N_ITEMS, synthetic_meta, synthetic_ratings
 
 import mmrec.config as config
 from mmrec.data.bundle import prepare
-
-from conftest import N_CLUSTERS, N_ITEMS, synthetic_meta, synthetic_ratings
 
 ROOT = Path(__file__).resolve().parents[1]
 DS = "synth"
@@ -65,7 +66,8 @@ def run_env(tmp_path_factory):
         np.save(config.art_dir(DS, "content") / f"{k}.npy", v)
     args = argparse.Namespace(force=False, workers=4, workers_dl=0, cnn_epochs=1, max_minutes=0.3,
                               rank_val_requests=300, redo=False, fresh=False, bench_queries=200, bench_requests=30,
-                              bench_scale=3000, bench_search=False)
+                              bench_scale=3000, bench_search=False, seeds=[0], replay_points=60,
+                              replay_batch_days=1)
     yield run, args, tmp
     mp.undo()
 
@@ -73,16 +75,17 @@ def run_env(tmp_path_factory):
 @pytest.fixture(scope="module")
 def trained(run_env):
     run, args, tmp = run_env
-    for s in ("baselines", "sequential", "twotower", "rank", "bandit", "serving"):
+    for s in ("baselines", "sequential", "twotower", "rank", "bandit", "serving", "replay"):
         getattr(run, f"stage_{s}")(args)
     return run_env
 
 
 def test_runner_stages_write_every_result(trained):
     run, args, tmp = trained
-    recs = [json.loads(l) for l in (tmp / "results" / f"{DS}.jsonl").read_text().splitlines()]
+    recs = [json.loads(ln) for ln in (tmp / "results" / f"{DS}.jsonl").read_text().splitlines()]
     names = {r["model"] for r in recs}
-    for want in ("Popularity (all-time)", "iALS (128 factors)", "SASRec (full softmax CE)", "BERT4Rec",
+    for want in ("Popularity (all-time)", "iALS (128 factors)", "Co-visitation (item-to-item)",
+                 "SASRec (full softmax CE)", "BERT4Rec",
                  "Two-tower: ID + text + image, hard negatives", "LightGBM re-ranker (all features)",
                  "LightGBM re-ranker (no multimodal features)", "Candidates ordered by SASRec score"):
         assert want in names, want
@@ -98,6 +101,13 @@ def test_runner_stages_write_every_result(trained):
     assert {"flat", "hnsw", "ivf"} <= set(serving["faiss"])
     assert serving["faiss"]["flat"]["recall@10_vs_flat"] == 1.0
     assert serving["api"]["/recommend/{user}"]["p50_ms"] > 0
+    assert len(bandit["ope_vs_logging"]) == 5
+    replay = json.loads((tmp / "results" / f"{DS}_replay.json").read_text())
+    st, sm = replay["modes"]["static"]["results"], replay["modes"]["streaming"]["results"]
+    assert st["Full pipeline"]["all"]["n"] == sm["Full pipeline"]["all"]["n"] > 0
+    if st["Full pipeline"]["new launches"]["n"]:
+        assert st["Full pipeline"]["new launches"]["hr@10"] == 0.0, "a frozen system cannot show unlaunched items"
+    assert (tmp / "results" / "per_request" / "bert4rec.npz").exists()
 
 
 def test_report_renders_tables(trained):
@@ -132,25 +142,23 @@ def test_api_end_to_end(trained, monkeypatch):
         assert "<form" in c.get("/").text
         r = c.get("/recommend/3", params={"k": 5}).json()
         assert len(r["items"]) == 5 and {"retrieval_ms", "rerank_ms"} <= set(r["timings_ms"])
-        seen = set()
         user_hist = [i for i, _ in app_mod.STATE["rec"].hist[3]]
         assert not set(x["item"] for x in r["items"]) & set(user_hist), "never recommend already-seen items"
         assert "bandit_ms" in c.get("/recommend/3", params={"k": 5, "explore": True}).json()["timings_ms"]
         assert len(c.get("/similar/7", params={"k": 4}).json()["similar"]) == 4
         assert c.get("/similar/999999").status_code == 404
-        # stream: an event for a new item must show up in the user's history (consumed by the bus thread)
+        # stream: an event must reach the user's history through the bus consumer thread. With KAFKA_BOOTSTRAP
+        # set this goes API -> Kafka broker -> consumer group -> Recommender.on_event (real broker round trip)
         before = app_mod.STATE["rec"].events_applied
         assert c.post("/events", json={"user": 3, "item": 11}).json()["queued"]
-        for _ in range(100):
-            if app_mod.STATE["rec"].events_applied > before:
-                break
-            import time
-
+        deadline = time.time() + (60 if os.environ.get("KAFKA_BOOTSTRAP") else 5)
+        while app_mod.STATE["rec"].events_applied <= before and time.time() < deadline:
             time.sleep(0.05)
         assert app_mod.STATE["rec"].events_applied == before + 1
         assert 11 in {i for i, _ in app_mod.STATE["rec"].hist[3]}
         r2 = c.get("/recommend/3", params={"k": 10}).json()
         assert 11 not in {x["item"] for x in r2["items"]}
-        assert c.post("/search/image", files={"file": ("x.txt", b"not an image", "text/plain")}).status_code in (400, 404)
+        bad = {"file": ("x.txt", b"not an image", "text/plain")}
+        assert c.post("/search/image", files=bad).status_code in (400, 404)
         st = c.get("/stats").json()
         assert st["events_applied"] >= 1 and "/recommend/{user}" in st["latency"]

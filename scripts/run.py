@@ -38,15 +38,22 @@ from mmrec.config import DATA, RESULTS, art_dir, device, seed_everything  # noqa
 
 DS = "amazon_video_games"
 IMG_DIR = DATA / "images" / DS
+SEED = 0  # training seed of the current pass; set by main() for every seed in --seeds
+SEEDED = ["baselines", "sequential", "twotower", "rank", "bandit"]  # stages repeated once per seed
+
+
+def sfx() -> str:
+    """File-name suffix for the current seed. Seed 0 keeps the plain names, which serving loads."""
+    return "" if SEED == 0 else f"_s{SEED}"
 
 
 def ckpt_path(tag: str) -> Path:
     """Per-epoch training state; deleted with --fresh, otherwise resumed automatically."""
-    return art_dir(DS, "ckpt") / f"{tag}.ckpt"
+    return art_dir(DS, "ckpt") / f"{tag}{sfx()}.ckpt"
 
 
 def stage_marker(stage: str) -> Path:
-    return art_dir(DS, "done") / f"{stage}.json"
+    return art_dir(DS, "done") / f"{stage}{sfx() if stage in SEEDED else ''}.json"
 
 
 def log(*a):
@@ -63,15 +70,27 @@ def drop_results(names: list[str]) -> None:
     p = results_path()
     if not p.exists():
         return
-    keep = [l for l in p.read_text(encoding="utf-8").splitlines() if l.strip() and json.loads(l)["model"] not in names]
-    p.write_text("".join(l + "\n" for l in keep), encoding="utf-8")
+    def stale(line: str) -> bool:
+        r = json.loads(line)
+        return r["model"] in names and r.get("seed", 0) == SEED
+
+    keep = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip() and not stale(ln)]
+    p.write_text("".join(ln + "\n" for ln in keep), encoding="utf-8")
+
+
+def slug(name: str) -> str:
+    return "".join(c if c.isalnum() else "_" for c in name.lower()).strip("_")
 
 
 def record(name: str, stage: str, res: dict, extra: dict | None = None) -> None:
     from mmrec.eval.evaluate import fmt_row, save_result
 
     drop_results([name])
-    save_result(results_path(), name, stage, res, extra)
+    save_result(results_path(), name, stage, res, {"seed": SEED, **(extra or {})})
+    if "_per_request" in res:  # per-request metrics for bootstrap CIs / paired tests (scripts/report.py)
+        d = RESULTS / "per_request"
+        d.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(d / f"{slug(name)}{sfx()}.npz", **res["_per_request"])
     if "all" in res:
         log(fmt_row(name, res))
 
@@ -177,7 +196,8 @@ def stage_content(a):
         cnn_txt = m.text(torch.as_tensor(text, device=dev)).float().cpu().numpy()
     np.save(out / "cnn_img.npy", cnn_img)
     np.save(out / "cnn_txt.npy", cnn_txt)
-    study["resnet_finetune"] = {**C.search_eval(cnn_img, cnn_txt, te), **{k: v for k, v in info.items() if k != "history"},
+    study["resnet_finetune"] = {**C.search_eval(cnn_img, cnn_txt, te),
+                                **{k: v for k, v in info.items() if k != "history"},
                                 "history": info["history"]}
     RESULTS.mkdir(exist_ok=True)
     (RESULTS / f"{DS}_search.json").write_text(json.dumps(study, indent=2))
@@ -190,22 +210,34 @@ def stage_content(a):
 def stage_baselines(a):
     from mmrec.data.bundle import Bundle
     from mmrec.models.baselines import ALS, Popularity
+    from mmrec.models.covisit import CoVisit
 
     b = Bundle(DS)
     text = np.load(art_dir(DS, "content") / "text.npy")
-    evaluate_scorer("Popularity (all-time)", Popularity(b).scorer, b, text)
-    evaluate_scorer("Popularity (last 30 days)", Popularity(b, 30).scorer, b, text)
+    if SEED == 0:  # deterministic models: one evaluation is enough
+        evaluate_scorer("Popularity (all-time)", Popularity(b).scorer, b, text)
+        pop30 = Popularity(b, 30)
+        evaluate_scorer("Popularity (last 30 days)", pop30.scorer, b, text)
+        es = b.eval_set("test")
+        cv = CoVisit(b.n_items).fit(b.inter, es.cutoff)
+        tie = pop30.scores(es.cutoff)
+        tie = 1e-6 * tie / max(float(tie.max()), 1.0)  # popularity only breaks ties among zero co-visit scores
+
+        def cv_scorer(es_, idx):
+            return cv.scorer(es_, idx) + tie[None, :].to(torch.float32)
+
+        evaluate_scorer("Co-visitation (item-to-item)", cv_scorer, b, text)
     tr = b.train
     t0 = time.time()
-    als = ALS(b.n_items, factors=128, reg=0.1, alpha=20, iters=15, device=device()).fit(
+    als = ALS(b.n_items, factors=128, reg=0.1, alpha=20, iters=15, device=device(), seed=SEED).fit(
         tr.user.to_numpy(), tr.item.to_numpy(), b.n_users)
     evaluate_scorer("iALS (128 factors)", als.scorer, b, text, {"train_seconds": time.time() - t0})
 
 
 def _save_seq(m, tag, kwargs, info):
     d = art_dir(DS, "models")
-    torch.save(m.state_dict(), d / f"{tag}.pt")
-    (d / f"{tag}.json").write_text(json.dumps({"kwargs": kwargs, "info": {k: v for k, v in info.items()}}, indent=2))
+    torch.save(m.state_dict(), d / f"{tag}{sfx()}.pt")
+    (d / f"{tag}{sfx()}.json").write_text(json.dumps({"kwargs": kwargs, "info": dict(info)}, indent=2))
 
 
 def stage_sequential(a):
@@ -223,12 +255,12 @@ def stage_sequential(a):
         ("BERT4Rec", "bert4rec", dict(causal=False), "ce"),
     ]
     for name, tag, kw, loss in runs:
-        seed_everything(0)
+        seed_everything(SEED)
         kwargs = dict(max_len=50, d=64, layers=2, heads=2, dropout=0.3, **kw)
         m = SeqRec(b.n_items, **kwargs).to(dev)
         log(f"training {name}")
         info = train_sequential(m, seqs, val, loss=loss, epochs=200, batch=256, lr=1e-3, patience=5, eval_every=2,
-                                max_minutes=a.max_minutes, ckpt=ckpt_path(tag), log=log)
+                                seed=SEED, max_minutes=a.max_minutes, ckpt=ckpt_path(tag), log=log)
         _save_seq(m, tag, kwargs, info)
         evaluate_scorer(name, m.scorer, b, text, {"train_seconds": info["train_seconds"],
                                                   "best_val_ndcg@10": info["best_val_ndcg@10"]})
@@ -257,23 +289,23 @@ def stage_twotower(a):
     d = art_dir(DS, "models")
     best = (-1.0, None)
     for tag, name, feats, use_id, neg in TT_VARIANTS:
-        seed_everything(0)
+        seed_everything(SEED)
         kwargs = dict(d=64, d_id=64, max_len=50, use_id=use_id, id_dropout=0.1, dropout=0.1, tau=0.05)
         m = TwoTower(b.n_items, {k: content[k] for k in feats}, b.train_item_mask, **kwargs).to(dev)
         log(f"training {name}")
         info = train_two_tower(m, seqs, freq, val, quick_metric, negatives=neg, epochs=30, batch=1024, patience=3,
-                               max_minutes=a.max_minutes, ckpt=ckpt_path(f"two_tower_{tag}"), log=log)
-        torch.save(m.state_dict(), d / f"two_tower_{tag}.pt")
+                               seed=SEED, max_minutes=a.max_minutes, ckpt=ckpt_path(f"two_tower_{tag}"), log=log)
+        torch.save(m.state_dict(), d / f"two_tower_{tag}{sfx()}.pt")
         cfg = {"content": feats, "kwargs": kwargs, "negatives": neg,
                "info": info}
-        (d / f"two_tower_{tag}.json").write_text(json.dumps(cfg, indent=2))
+        (d / f"two_tower_{tag}{sfx()}.json").write_text(json.dumps(cfg, indent=2))
         evaluate_scorer(name, m.scorer, b, content["text"], {"train_seconds": info["train_seconds"],
                                                               "best_val_ndcg@10": info["best_val_ndcg@10"]})
         if info["best_val_ndcg@10"] > best[0] and feats:
             best = (info["best_val_ndcg@10"], tag)
-    log(f"best two-tower on validation: {best[1]} ({best[0]:.4f}) -> two_tower_best")
+    log(f"best two-tower on validation: {best[1]} ({best[0]:.4f}) -> two_tower_best{sfx()}")
     for ext in ("pt", "json"):
-        (d / f"two_tower_best.{ext}").write_bytes((d / f"two_tower_{best[1]}.{ext}").read_bytes())
+        (d / f"two_tower_best{sfx()}.{ext}").write_bytes((d / f"two_tower_{best[1]}{sfx()}.{ext}").read_bytes())
 
 
 def _ranker_inputs():
@@ -285,8 +317,8 @@ def _ranker_inputs():
 
     b, dev = Bundle(DS), device()
     content = load_content(DS)
-    tt = load_two_tower(DS, "best", b, content, dev)
-    sas = load_seq(DS, "sasrec", b.n_items, dev)
+    tt = load_two_tower(DS, f"best{sfx()}", b, content, dev)
+    sas = load_seq(DS, f"sasrec{sfx()}", b.n_items, dev)
     side = ItemSide.from_items(b.items, content["clip_img"], content["clip_txt"], content["text"], content["has_image"])
     store = build_store(b.inter)
     return b, content, tt, sas, side, store, Popularity(b, 30), item_features_asof
@@ -294,17 +326,20 @@ def _ranker_inputs():
 
 def stage_rank(a):
     from mmrec.eval.evaluate import evaluate_topk
+    from mmrec.models.covisit import CoVisit
     from mmrec.rank.reranker import FEATURES, build_candidates, candidate_recall, rank_topk, to_matrix, train_ranker
     from mmrec.train import val_subset
 
     b, content, tt, sas, side, store, pop, asof = _ranker_inputs()
-    kw = dict(k_tt=150, k_sas=100, k_pop=50)
-    es_v = val_subset(b, a.rank_val_requests)
+    kw = dict(k_tt=150, k_sas=100, k_cv=100, k_pop=200)
+    es_v = val_subset(b, a.rank_val_requests, seed=SEED)
     es_t = b.eval_set("test")
     log(f"candidates: val {len(es_v):,} requests, test {len(es_t):,} requests")
-    cv = build_candidates(es_v, tt.scorer, sas.scorer, pop.scores(es_v.cutoff).numpy(),
+    co_v = CoVisit(b.n_items).fit(b.inter, es_v.cutoff)
+    co_t = CoVisit(b.n_items).fit(b.inter, es_t.cutoff)
+    cv = build_candidates(es_v, tt.scorer, sas.scorer, co_v.scorer, pop.scores(es_v.cutoff).numpy(),
                           asof(store, b.n_items, es_v.cutoff), side, **kw)
-    ct = build_candidates(es_t, tt.scorer, sas.scorer, pop.scores(es_t.cutoff).numpy(),
+    ct = build_candidates(es_t, tt.scorer, sas.scorer, co_t.scorer, pop.scores(es_t.cutoff).numpy(),
                           asof(store, b.n_items, es_t.cutoff), side, **kw)
     rec_v, rec_t = candidate_recall(cv, es_v), candidate_recall(ct, es_t)
     log(f"candidate recall (ceiling for any re-ranker): val {rec_v:.4f} test {rec_t:.4f}, "
@@ -314,9 +349,10 @@ def stage_rank(a):
         "LightGBM re-ranker (all features)": FEATURES,
         "LightGBM re-ranker (no multimodal features)": [f for f in FEATURES if f not in ("img_sim", "img_txt_sim",
                                                                                          "txt_sim", "has_image")],
+        "LightGBM re-ranker (no co-visitation features)": [f for f in FEATURES if f not in ("cv_score", "cv_rank")],
     }
     for name, feats in ablations.items():
-        ranker = train_ranker(_mask_features(cv, feats), log=log)
+        ranker = train_ranker(_mask_features(cv, feats), seed=SEED, log=log)
         scores = ranker.predict(to_matrix(_mask_features(ct, feats)))
         top = rank_topk(ct, scores, len(es_t), K=100)
         res = evaluate_topk(top, es_t, b, item_emb=content["text"])
@@ -324,8 +360,8 @@ def stage_rank(a):
         record(name, "test", res, {"candidate_recall": rec_t, "n_features": len(feats),
                                     "feature_gain": {k: v for k, v in imp.items() if k in feats}})
         if feats is FEATURES:
-            ranker.save_model(str(d / "ranker.txt"))
-            np.savez_compressed(d / "test_candidates.npz", **ct, scores=scores)
+            ranker.save_model(str(d / f"ranker{sfx()}.txt"))
+            np.savez_compressed(d / f"test_candidates{sfx()}.npz", **ct, scores=scores)
     # SASRec ordering of the same candidate pool: isolates what the re-ranker adds over its best input
     top = rank_topk(ct, ct["sas_score"], len(es_t), K=100)
     record("Candidates ordered by SASRec score", "test", evaluate_topk(top, es_t, b, item_emb=content["text"]))
@@ -349,7 +385,7 @@ def stage_bandit(a):
 
     b = Bundle(DS)
     d = art_dir(DS, "models")
-    z = dict(np.load(d / "test_candidates.npz"))
+    z = dict(np.load(d / f"test_candidates{sfx()}.npz"))
     es = b.eval_set("test")
     N = 20
     order = np.lexsort((-z["scores"], z["req"]))
@@ -394,13 +430,26 @@ def stage_bandit(a):
         e = ope[pol.name]
         log(f"  OPE {pol.name:<34} true {e['true']:.4f}  IPS {e['IPS']:.4f}  SNIPS {e['SNIPS']:.4f}  "
             f"DM {e['DM']:.4f}  DR {e['DR']:.4f}")
-    (RESULTS / f"{DS}_bandit.json").write_text(json.dumps(
+    # how much exploration must the *logging* policy do before the target policy can be judged offline?
+    # a softmax over the ranker's order with temperature T: low T ~ the ranker itself, high T ~ uniform.
+    sweep = []
+    target = lin.frozen()
+    truth = B.true_value(target, ev)
+    for T in (1.0, 3.0, 10.0, 30.0, 1000.0):
+        lg = B.log_data(B.SoftmaxRanker(T), ev, np.random.default_rng(1))
+        e = B.ope(target, ev, lg, B.fit_reward_model(ev, lg))
+        sweep.append({"temperature": T, "logging_value": float(lg["r"].mean()), "true": truth, **e})
+        log(f"  OPE vs logging T={T:<6g} ESS {e['ess']:8.0f}  DR err {abs(e['DR'] - truth) / truth:6.1%}  "
+            f"IPS err {abs(e['IPS'] - truth) / truth:6.1%}")
+    (RESULTS / f"{DS}_bandit{sfx()}.json").write_text(json.dumps(
         {"contexts": {"requests": ctx.R, "arms": N, "dim": dim, "ranker_top1_ctr": float(ctx.p[:, 0].mean()),
-                      "oracle_ctr": float(ctx.p.max(1).mean())}, "ab_test": ab, "ope": ope}, indent=2))
+                      "oracle_ctr": float(ctx.p.max(1).mean())}, "ab_test": ab, "ope": ope,
+         "ope_vs_logging": sweep}, indent=2))
     # serving policy: LinUCB trained on all contexts, with the feature standardisation the API needs
     serve = B.LinearBandit(dim, "ucb", alpha=0.1)
     B.run_policy(serve, ctx, np.arange(ctx.R), rng)
-    np.savez(d / "linucb.npz", A_inv=serve.A_inv, b=serve.b, alpha=0.1, mu=mu, sd=sd)
+    if SEED == 0:
+        np.savez(d / "linucb.npz", A_inv=serve.A_inv, b=serve.b, alpha=0.1, mu=mu, sd=sd)
 
 
 def _faiss_bench(V: np.ndarray, Q: np.ndarray, k: int = 10) -> dict:
@@ -495,7 +544,8 @@ def stage_serving(a):
                     api.setdefault(label, []).append(ms)
         stage_ms = {}
         for u in users:
-            for k_, v in c.get(f"/recommend/{int(u)}", params={"k": 10, "explore": "true"}).json()["timings_ms"].items():
+            timings = c.get(f"/recommend/{int(u)}", params={"k": 10, "explore": "true"}).json()["timings_ms"]
+            for k_, v in timings.items():
                 stage_ms.setdefault(k_, []).append(v)
     out["api"] = {k: {"n": len(v), "p50_ms": float(np.percentile(v, 50)), "p95_ms": float(np.percentile(v, 95)),
                       "p99_ms": float(np.percentile(v, 99))} for k, v in api.items()}
@@ -506,7 +556,80 @@ def stage_serving(a):
     (RESULTS / f"{DS}_serving.json").write_text(json.dumps(out, indent=2))
 
 
-STAGES = ["prepare", "images", "content", "baselines", "sequential", "twotower", "rank", "bandit", "serving"]
+def stage_replay(a):
+    """Online replay: stream every post-cutoff event, in time order, through the serving Recommender and score
+    its live top-10 for that user just before each sampled event happens (leave-next-out, one target).
+
+    static    the system frozen at the cutoff: no new events, no new launches, no batch refresh
+    streaming every event is pushed as it happens (user history, item counters, new launches enter the
+              catalogue on their first event) and a daily batch job re-materialises the feature store and
+              refits co-visitation from the warehouse as of that day
+    Both modes score the same events with the same trained models; only the data flow differs."""
+    from mmrec.data.bundle import Bundle
+    from mmrec.features.definitions import DAY
+    from mmrec.serving.pipeline import Recommender
+
+    b = Bundle(DS)
+    ev = b.inter[b.inter.ts >= b.t_test].sort_values("ts", kind="stable")
+    U, IT, TS, RT = (ev[c].to_numpy() for c in ("user", "item", "ts", "rating"))
+    pts = np.unique(np.linspace(0, len(ev) - 1, min(a.replay_points, len(ev))).astype(int))
+    is_pt = np.zeros(len(ev), bool)
+    is_pt[pts] = True
+    new_launch = b.first_seen[IT] >= b.t_test
+    log(f"replaying {len(ev):,} events over {(TS[-1] - TS[0]) / DAY:.0f} days, scoring {len(pts):,} of them "
+        f"({new_launch.mean():.1%} of events are on products launched after the cutoff)")
+
+    def score(items: list[int], target: int) -> tuple[float, float, float]:
+        if target in items[:10]:
+            r = items.index(target)
+            return 1.0, 1.0 / np.log2(r + 2), 1.0 / (r + 1)
+        return 0.0, 0.0, 0.0
+
+    out = {"events": int(len(ev)), "scored": int(len(pts)), "days": float((TS[-1] - TS[0]) / DAY),
+           "new_launch_share": float(new_launch.mean()), "modes": {}}
+    for mode in ("static", "streaming"):
+        t0 = time.time()
+        rec = Recommender(DS, with_search=False, warehouse=b.inter)
+        next_batch = (b.t_test // DAY + 1) * DAY
+        rows = []
+        for j in range(len(ev)):
+            u, i, ts = int(U[j]), int(IT[j]), int(TS[j])
+            if mode == "streaming":
+                while ts >= next_batch:  # batch job at each midnight sees only events strictly before it
+                    if next_batch % (a.replay_batch_days * DAY) == 0 or a.replay_batch_days == 1:
+                        rec.refresh_batch(next_batch - 1)
+                    next_batch += DAY
+            if is_pt[j]:
+                seen = {x for x, _ in rec.hist.get(u, [])}
+                pop = [x for x in rec._pop()[: 10 + len(seen)].tolist() if x not in seen][:10]
+                full = [c["item"] for c in rec.recommend(u, k=10)["items"]]
+                rows.append((ts, new_launch[j], len(seen), *score(pop, i), *score(full, i)))
+            if mode == "streaming":
+                rec.on_event({"user": u, "item": i, "ts": ts, "rating": float(RT[j])})
+        R = np.array(rows, dtype=np.float64)
+        res = {}
+        groups = {"all": np.ones(len(R), bool), "existing products": R[:, 1] == 0,
+                  "new launches": R[:, 1] == 1, "users with no history": R[:, 2] == 0}
+        for sys_name, c in (("Popularity (30-day, feature store)", 3), ("Full pipeline", 6)):
+            res[sys_name] = {g: {"n": int(m.sum()), "hr@10": float(R[m, c].mean()) if m.any() else None,
+                                 "ndcg@10": float(R[m, c + 1].mean()) if m.any() else None,
+                                 "mrr@10": float(R[m, c + 2].mean()) if m.any() else None}
+                             for g, m in groups.items()}
+            month = ((R[:, 0] - b.t_test) // (30 * DAY)).astype(int)
+            res[sys_name]["hr@10_by_month"] = [float(R[month == k, c].mean()) for k in range(month.max() + 1)
+                                               if (month == k).any()]
+            res[sys_name]["n_by_month"] = [int((month == k).sum()) for k in range(month.max() + 1)
+                                           if (month == k).any()]
+        out["modes"][mode] = {"seconds": round(time.time() - t0, 1), "results": res}
+        for sys_name, r in res.items():
+            log(f"  {mode:<9} {sys_name:<36} HR@10 {r['all']['hr@10']:.4f}  NDCG@10 {r['all']['ndcg@10']:.4f}  "
+                f"new launches HR@10 {r['new launches']['hr@10'] or 0:.4f}")
+    RESULTS.mkdir(exist_ok=True)
+    (RESULTS / f"{DS}_replay.json").write_text(json.dumps(out, indent=2))
+
+
+STAGES = ["prepare", "images", "content", "baselines", "sequential", "twotower", "rank", "bandit", "serving",
+          "replay"]
 
 
 def main():
@@ -517,7 +640,11 @@ def main():
     p.add_argument("--workers-dl", type=int, default=4, help="DataLoader workers")
     p.add_argument("--cnn-epochs", type=int, default=6)
     p.add_argument("--max-minutes", type=float, default=40, help="time budget per neural model")
-    p.add_argument("--rank-val-requests", type=int, default=15000)
+    p.add_argument("--rank-val-requests", type=int, default=12000)
+    p.add_argument("--seeds", type=int, nargs="+", default=[0],
+                   help="training seeds; the trainable stages (" + ", ".join(SEEDED) + ") run once per seed")
+    p.add_argument("--replay-points", type=int, default=4000, help="post-cutoff events scored in the replay")
+    p.add_argument("--replay-batch-days", type=int, default=1, help="batch refresh period in the replay")
     p.add_argument("--bench-queries", type=int, default=2000, help="FAISS benchmark queries (test-user vectors)")
     p.add_argument("--bench-requests", type=int, default=200, help="timed API requests per endpoint")
     p.add_argument("--bench-scale", type=int, default=1_000_000, help="scaled synthetic catalogue for FAISS")
@@ -530,17 +657,35 @@ def main():
     if a.fresh:
         for f in art_dir(DS, "ckpt").glob("*.ckpt"):
             f.unlink()
+    global SEED
+    # seed-major order: a whole seed (baselines -> bandit) finishes before the next starts, so an interrupted
+    # multi-seed run still leaves complete seeds behind
+    plan = []
     for s in STAGES if a.stage == "all" else [a.stage]:
+        if s in SEEDED:
+            plan += [(s, sd) for sd in a.seeds]
+        else:
+            plan.append((s, 0))
+    if a.stage == "all":
+        first = next(i for i, (s, _) in enumerate(plan) if s in SEEDED)
+        last = max(i for i, (s, _) in enumerate(plan) if s in SEEDED)
+        seeded = sorted(plan[first : last + 1], key=lambda x: (x[1], STAGES.index(x[0])))
+        plan = plan[:first] + seeded + plan[last + 1 :]
+    for s, sd in plan:
+        SEED = sd
+        seed_everything(sd)
         mark = stage_marker(s)
+        label = f"{s} (seed {sd})" if s in SEEDED and len(a.seeds) > 1 else s
         if mark.exists() and not a.redo and a.stage == "all":
-            log(f"===== {s}: already done ({json.loads(mark.read_text())['finished']}), skipping")
+            log(f"===== {label}: already done ({json.loads(mark.read_text())['finished']}), skipping")
             continue
         t0 = time.time()
-        log(f"===== {s}")
+        log(f"===== {label}")
         globals()[f"stage_{s}"](a)
         mins = (time.time() - t0) / 60
         mark.write_text(json.dumps({"finished": time.strftime("%Y-%m-%d %H:%M"), "minutes": round(mins, 1)}))
-        log(f"===== {s} done in {mins:.1f} min")
+        log(f"===== {label} done in {mins:.1f} min")
+    SEED = 0
     if a.stage == "all":
         from report import write_report
 

@@ -1,36 +1,56 @@
 # Results
 
-_Dataset: `amazon_video_games`. Test window = interactions after the test cutoff; every metric is over the full catalogue (no sampled negatives), with items already in the user's history excluded._
+_Dataset: `amazon_video_games`. Every metric is over the full catalogue that existed at the test cutoff (no sampled negatives), with items already in the user's history excluded. Values with ± are mean ± standard deviation over 3 training seeds. _
+
+**Protocol.** 10,912 test users and 23,346 target purchases over a 393-day window after the cutoff. Another 17,384 purchases (43%) are of 1,438 products launched after the cutoff. A snapshot taken at the cutoff cannot recommend those, so they are left out of the static evaluation and scored by the online replay below.
 
 ### Model progression (all test users)
 
-| Model | Recall@10 | Recall@20 | NDCG@10 | HR@10 | MRR@100 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Popularity (all-time) | 0.0050 | 0.0071 | 0.0032 | 0.0129 | 0.0059 |
-| Popularity (last 30 days) | 0.0265 | 0.0375 | 0.0166 | 0.0564 | 0.0251 |
-| iALS (128 factors) | 0.0092 | 0.0149 | 0.0058 | 0.0188 | 0.0089 |
-| Two-tower: ID only | 0.0123 | 0.0199 | 0.0074 | 0.0237 | 0.0106 |
-| Two-tower: ID + text + image, hard negatives | 0.0142 | 0.0229 | 0.0088 | 0.0269 | 0.0127 |
-| SASRec (BCE, original paper) | 0.0133 | 0.0206 | 0.0086 | 0.0281 | 0.0135 |
-| SASRec (full softmax CE) | 0.0166 | 0.0262 | 0.0104 | 0.0353 | 0.0162 |
-| BERT4Rec | 0.0158 | 0.0260 | 0.0101 | 0.0326 | 0.0161 |
-| LightGBM re-ranker (all features) | **0.0324** | **0.0487** | **0.0201** | **0.0639** | **0.0296** |
+| Model | Recall@10 | Recall@20 | NDCG@10 | HR@10 | MRR@100 | Seeds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Popularity (all-time) | 0.0067 | 0.0094 | 0.0042 | 0.0156 | 0.0071 | 1 |
+| iALS (128 factors) | 0.0121 ± 0.0004 | 0.0195 ± 0.0003 | 0.0074 ± 0.0003 | 0.0236 ± 0.0007 | 0.0108 ± 0.0005 | 3 |
+| Co-visitation (item-to-item) | 0.0250 | 0.0394 | 0.0152 | 0.0495 | 0.0227 | 1 |
+| Popularity (last 30 days) | 0.0355 | 0.0503 | 0.0216 | 0.0684 | 0.0304 | 1 |
+| Two-tower: ID only | 0.0157 ± 0.0014 | 0.0257 ± 0.0010 | 0.0094 ± 0.0007 | 0.0275 ± 0.0019 | 0.0130 ± 0.0007 | 3 |
+| Two-tower: ID + text | 0.0190 ± 0.0018 | 0.0313 ± 0.0014 | 0.0113 ± 0.0011 | 0.0339 ± 0.0023 | 0.0159 ± 0.0011 | 3 |
+| SASRec (BCE, original paper) | 0.0163 ± 0.0012 | 0.0254 ± 0.0011 | 0.0100 ± 0.0008 | 0.0323 ± 0.0024 | 0.0146 ± 0.0009 | 3 |
+| BERT4Rec | 0.0200 ± 0.0005 | 0.0324 ± 0.0017 | 0.0126 ± 0.0003 | 0.0404 ± 0.0010 | 0.0189 ± 0.0006 | 3 |
+| SASRec (full softmax CE) | 0.0191 ± 0.0003 | 0.0302 ± 0.0007 | 0.0116 ± 0.0004 | 0.0356 ± 0.0013 | 0.0166 ± 0.0006 | 3 |
+| LightGBM re-ranker (all features) | **0.0394 ± 0.0008** | **0.0654 ± 0.0003** | **0.0238 ± 0.0009** | **0.0712 ± 0.0031** | **0.0345 ± 0.0017** | 3 |
+
+### Which differences are real?
+
+Paired bootstrap over the test users (2,000 resamples, seed 0): NDCG@10 of the first model minus the second, with its 95% interval. "Seeds" counts the training seeds in which the first model scored higher. A difference counts as significant only when the interval excludes zero.
+
+| Comparison | Δ NDCG@10 | 95% CI | p | Seeds | Significant |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Full pipeline vs recent popularity | +0.0017 (+8%) | [-0.0006, +0.0039] | 0.128 | 1/1 | no |
+| Full pipeline vs SASRec alone | +0.0115 (+97%) | [+0.0095, +0.0135] | <0.001 | 3/3 | yes |
+| Re-ranker vs SASRec order of the same pool | +0.0115 (+97%) | [+0.0095, +0.0135] | <0.001 | 3/3 | yes |
+| Multimodal features in the re-ranker | +0.0002 (+1%) | [-0.0015, +0.0020] | 0.787 | 3/3 | no |
+| Co-visitation features in the re-ranker | -0.0004 (-2%) | [-0.0019, +0.0010] | 0.548 | 2/3 | no |
+| Hard vs random negatives (two-tower) | -0.0005 (-4%) | [-0.0015, +0.0004] | 0.326 | 2/3 | no |
+| Image features in the two-tower | -0.0006 (-5%) | [-0.0015, +0.0002] | 0.184 | 2/3 | no |
+| SASRec vs BERT4Rec | -0.0011 (-8%) | [-0.0025, +0.0004] | 0.144 | 0/3 | no |
+| SASRec: full-softmax CE vs original BCE | +0.0012 (+11%) | [-0.0004, +0.0028] | 0.139 | 3/3 | no |
 
 ### Result groups (NDCG@10)
 
 Held-out users never appear in any training data; cold users have at most 2 prior interactions; the cold-item column scores only targets that never occur in training.
 
-| NDCG@10 | All (n=13,218) | Warm users (n=9,089) | Held-out users (n=1,067) | Cold users (≤2 prior) (n=3,062) | Cold-item targets (n=8,772) |
+| NDCG@10 | All (n=10,912) | Warm users (n=7,527) | Held-out users (n=853) | Cold users (≤2 prior) (n=2,532) | Cold-item targets (n=5,524) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Popularity (all-time) | 0.0032 | 0.0031 | 0.0028 | 0.0037 | 0.0000 |
-| Popularity (last 30 days) | 0.0166 | 0.0169 | 0.0171 | **0.0154** | **0.0090** |
-| iALS (128 factors) | 0.0058 | 0.0068 | 0.0040 | 0.0035 | 0.0000 |
-| Two-tower: ID only | 0.0074 | 0.0092 | 0.0058 | 0.0027 | 0.0000 |
-| Two-tower: ID + text + image, hard negatives | 0.0088 | 0.0106 | 0.0083 | 0.0038 | 0.0003 |
-| SASRec (BCE, original paper) | 0.0086 | 0.0095 | 0.0055 | 0.0070 | 0.0000 |
-| SASRec (full softmax CE) | 0.0104 | 0.0111 | 0.0103 | 0.0084 | 0.0000 |
-| BERT4Rec | 0.0101 | 0.0111 | 0.0113 | 0.0069 | 0.0000 |
-| LightGBM re-ranker (all features) | **0.0201** | **0.0217** | **0.0200** | 0.0151 | 0.0080 |
+| Popularity (all-time) | 0.0042 | 0.0041 | 0.0035 | 0.0047 | 0.0000 |
+| iALS (128 factors) | 0.0074 | 0.0086 | 0.0051 | 0.0048 | 0.0000 |
+| Co-visitation (item-to-item) | 0.0152 | 0.0146 | 0.0150 | 0.0172 | **0.0182** |
+| Popularity (last 30 days) | 0.0216 | 0.0216 | 0.0222 | **0.0215** | 0.0157 |
+| Two-tower: ID only | 0.0094 | 0.0114 | 0.0094 | 0.0036 | 0.0000 |
+| Two-tower: ID + text | 0.0113 | 0.0136 | 0.0102 | 0.0049 | 0.0001 |
+| SASRec (BCE, original paper) | 0.0100 | 0.0105 | 0.0117 | 0.0081 | 0.0000 |
+| BERT4Rec | 0.0126 | 0.0131 | 0.0151 | 0.0103 | 0.0000 |
+| SASRec (full softmax CE) | 0.0116 | 0.0128 | 0.0117 | 0.0080 | 0.0000 |
+| LightGBM re-ranker (all features) | **0.0238** | **0.0248** | **0.0239** | 0.0208 | 0.0064 |
 
 ### Coverage and diversity (top-10 lists)
 
@@ -39,14 +59,15 @@ Coverage = share of the catalogue shown to anyone; Gini = exposure concentration
 | Model | Coverage | Gini ↓ | Head share ↓ | Novelty | ILD |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Popularity (all-time) | 0.0007 | 1.000 | 1.000 | 5.63 | 0.758 |
+| iALS (128 factors) | 0.0963 | 0.975 | 0.892 | 8.77 | 0.668 |
+| Co-visitation (item-to-item) | 0.2820 | 0.931 | 0.583 | 10.86 | 0.723 |
 | Popularity (last 30 days) | 0.0006 | 1.000 | 0.800 | 9.06 | 0.744 |
-| iALS (128 factors) | 0.0987 | 0.975 | 0.889 | 8.79 | 0.670 |
-| Two-tower: ID only | 0.1279 | 0.985 | 0.827 | 8.85 | 0.671 |
-| Two-tower: ID + text + image, hard negatives | 0.0762 | 0.992 | 0.875 | 8.41 | 0.662 |
-| SASRec (BCE, original paper) | 0.0382 | 0.997 | 0.981 | 7.77 | 0.710 |
-| SASRec (full softmax CE) | 0.1051 | 0.987 | 0.897 | 8.75 | 0.670 |
-| BERT4Rec | 0.1274 | 0.984 | 0.812 | 9.19 | 0.662 |
-| LightGBM re-ranker (all features) | 0.0931 | 0.992 | 0.848 | 9.67 | 0.633 |
+| Two-tower: ID only | 0.1501 | 0.980 | 0.823 | 8.95 | 0.667 |
+| Two-tower: ID + text | 0.1363 | 0.982 | 0.837 | 8.99 | 0.647 |
+| SASRec (BCE, original paper) | 0.0963 | 0.990 | 0.930 | 8.77 | 0.684 |
+| BERT4Rec | 0.1000 | 0.987 | 0.853 | 8.96 | 0.666 |
+| SASRec (full softmax CE) | 0.2100 | 0.970 | 0.780 | 9.43 | 0.666 |
+| LightGBM re-ranker (all features) | 0.0981 | 0.991 | 0.877 | 9.28 | 0.630 |
 
 ### Two-tower retrieval: features and hard vs random negatives
 
@@ -54,23 +75,35 @@ Recall@50 is the number that matters for a retrieval stage (it feeds the re-rank
 
 | Item tower | Recall@50 | NDCG@10 | Cold-item Recall@50 | Val NDCG@10 | Train min |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ID only | 0.0372 | 0.0074 | 0.0000 | 0.0122 | 4.3 |
-| text only (no ID) | 0.0349 | 0.0070 | **0.0105** | 0.0098 | 2.5 |
-| ID + text | **0.0447** | **0.0100** | 0.0039 | **0.0140** | 3.0 |
-| ID + text + image | 0.0428 | 0.0091 | 0.0058 | 0.0130 | 2.7 |
-| ID + text + image, hard negatives | 0.0407 | 0.0088 | 0.0051 | 0.0127 | 20.1 |
+| ID only | 0.0477 ± 0.0026 | 0.0094 ± 0.0007 | 0.0000 ± 0.0000 | 0.0150 | 4.8 |
+| text only (no ID) | 0.0437 ± 0.0055 | 0.0091 ± 0.0009 | **0.0178 ± 0.0042** | 0.0116 | 2.0 |
+| ID + text | 0.0559 ± 0.0022 | 0.0113 ± 0.0011 | 0.0053 ± 0.0003 | **0.0163** | 3.6 |
+| ID + text + image | 0.0566 ± 0.0007 | 0.0117 ± 0.0003 | 0.0063 ± 0.0014 | 0.0158 | 4.0 |
+| ID + text + image, hard negatives | **0.0581 ± 0.0015** | **0.0117 ± 0.0003** | 0.0065 ± 0.0008 | 0.0158 | 18.0 |
 
 ### Re-ranker on vs off
 
-All three rows rank the same candidate pool (two-tower ∪ SASRec ∪ recent popularity); its recall — the ceiling for any re-ranker — is 0.1500.
+Every row ranks the same candidate pool (two-tower ∪ SASRec ∪ co-visitation ∪ recent popularity). Its recall, the ceiling for any re-ranker, is 0.3143 ± 0.0018.
 
 | Ordering | NDCG@10 | Recall@20 | MRR@100 |
 | --- | ---: | ---: | ---: |
-| Candidates ordered by SASRec score | 0.0104 | 0.0262 | 0.0162 |
-| LightGBM re-ranker (no multimodal features) | 0.0180 | 0.0470 | 0.0275 |
-| LightGBM re-ranker (all features) | **0.0201** | **0.0487** | **0.0296** |
+| Candidates ordered by SASRec score | 0.0116 ± 0.0004 | 0.0302 ± 0.0007 | 0.0166 ± 0.0006 |
+| LightGBM re-ranker (no co-visitation features) | 0.0230 ± 0.0008 | 0.0612 ± 0.0015 | 0.0328 ± 0.0007 |
+| LightGBM re-ranker (no multimodal features) | 0.0215 ± 0.0015 | 0.0567 ± 0.0026 | 0.0308 ± 0.0014 |
+| LightGBM re-ranker (all features) | **0.0238 ± 0.0009** | **0.0654 ± 0.0003** | **0.0345 ± 0.0017** |
 
-Top LambdaMART features by gain share: `item_days_since_last` 9%, `tt_rank` 9%, `txt_sim` 8%, `user_days_since_last` 8%, `item_age_days` 7%, `img_txt_sim` 7%, `sas_rank` 7%, `log_price` 7%, `log_pop_30d` 6%, `img_sim` 5%.
+Top LambdaMART features by gain share (seed 0): `tt_rank` 11%, `user_days_since_last` 8%, `sas_rank` 8%, `img_txt_sim` 7%, `sas_score` 7%, `item_age_days` 7%, `log_pop_30d` 7%, `txt_sim` 6%, `cv_rank` 5%, `item_days_since_last` 5%.
+
+### Online replay: what the stream is worth
+
+All 40,730 post-cutoff events (393 days) are streamed in time order through the serving system. Before each of 4,000 evenly spaced events, the system's live top-10 for that user is checked for the item they are about to buy. Frozen: the system as trained, with no new data. Streaming: every event updates user histories and item counters as it happens, new products enter the catalogue with their first sale, and a nightly batch job re-materialises the feature store and refits co-visitation. Both modes use the same trained models. 43% of the events are on products launched after the cutoff.
+
+| System | Data flow | HR@10 | NDCG@10 | HR@10 existing products | HR@10 new launches | HR@10 users with no history |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Popularity (30-day, feature store) | frozen at cutoff | 0.0168 | 0.0095 | 0.0295 | 0.0000 | 0.0072 |
+| Full pipeline | frozen at cutoff | 0.0198 | 0.0105 | 0.0348 | 0.0000 | 0.0088 |
+| Popularity (30-day, feature store) | streaming + daily batch | 0.0300 | 0.0150 | 0.0212 | 0.0416 | **0.0260** |
+| Full pipeline | streaming + daily batch | **0.0515** | **0.0269** | **0.0533** | **0.0491** | 0.0130 |
 
 ### Image encoders: CNN vs ViT for product search
 
@@ -85,46 +118,56 @@ Held-out gallery of 2,560 products the heads never trained on; each product's te
 
 ### Exploration: simulated A/B test
 
-13,218 test requests × 20 ranked candidates. Click probabilities come from a simulator grounded in what users actually interacted with after the cutoff; the ranker's top-1 click rate is 0.0549 and an oracle picking the best arm gets 0.0980. Mean ± 95% CI over 5 seeds.
+10,912 test requests × 20 ranked candidates. Click probabilities come from a simulator grounded in what users actually interacted with after the cutoff; the ranker's top-1 click rate is 0.0548 and an oracle picking the best arm gets 0.1073. Mean ± 95% CI over 5 seeds.
 
 | Policy | Expected CTR | Explore rate | Unique items shown |
 | --- | ---: | ---: | ---: |
-| greedy (no exploration) | 0.0546 ± 0.0005 | 0.00 | 329 |
-| eps-greedy ranker (eps=0.1) | 0.0547 ± 0.0010 | 0.10 | 458 |
-| linear eps-greedy (eps=0.1) | 0.0519 ± 0.0013 | 0.93 | 487 |
-| LinUCB (alpha=0.1) | 0.0522 ± 0.0015 | 0.85 | 443 |
-| LinUCB (alpha=0.5) | 0.0526 ± 0.0011 | 0.79 | 490 |
+| greedy (no exploration) | 0.0550 ± 0.0013 | 0.00 | 321 |
+| eps-greedy ranker (eps=0.1) | 0.0539 ± 0.0007 | 0.10 | 436 |
+| linear eps-greedy (eps=0.1) | 0.0534 ± 0.0008 | 0.85 | 510 |
+| LinUCB (alpha=0.1) | 0.0533 ± 0.0013 | 0.90 | 368 |
+| LinUCB (alpha=0.5) | 0.0532 ± 0.0014 | 0.80 | 484 |
 
 ### Off-policy evaluation
 
-Logs were collected by a softmax logging policy on half the requests; each target policy is scored from those logs only, then compared with its true value from the simulator (relative error in brackets).
+Logs were collected by a softmax logging policy (T=3) on half the requests; each target policy is scored from those logs only, then compared with its true value from the simulator (relative error in brackets).
 
 | Target policy | True value | IPS | SNIPS | Direct method | Doubly robust | Effective sample size |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| greedy (no exploration) | 0.0548 | 0.0528 (3.7%) | 0.0534 (2.5%) | 0.0517 (5.6%) | 0.0533 (2.6%) | 1,854 |
-| eps-greedy ranker (eps=0.1) | 0.0543 | 0.0535 (1.5%) | 0.0544 (0.2%) | 0.0516 (5.0%) | 0.0543 (0.0%) | 2,153 |
-| LinUCB (alpha=0.1) [frozen] | 0.0530 | 0.0615 (16.1%) | 0.0652 (23.0%) | 0.0524 (1.0%) | 0.0646 (22.0%) | 12 |
+| greedy (no exploration) | 0.0544 | 0.0633 (16.4%) | 0.0649 (19.4%) | 0.0644 (18.5%) | 0.0648 (19.1%) | 1,509 |
+| eps-greedy ranker (eps=0.1) | 0.0540 | 0.0649 (20.3%) | 0.0669 (24.1%) | 0.0633 (17.3%) | 0.0667 (23.6%) | 1,755 |
+| LinUCB (alpha=0.1) [frozen] | 0.0555 | 0.0368 (33.8%) | 0.0355 (36.0%) | 0.0566 (1.9%) | 0.0313 (43.7%) | 36 |
+
+How much must the logging policy explore before LinUCB can be judged offline? The same LinUCB policy, evaluated from logs collected at increasing softmax temperature (higher = closer to uniform), with the click rate the logging policy itself earned:
+
+| Logging temperature | Logging CTR | Effective sample size | IPS error | SNIPS error | DR error | DM error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.0502 | 9 | 32.7% | 29.2% | 28.9% | 24.2% |
+| 3 | 0.0500 | 207 | 18.1% | 33.3% | 25.9% | 13.0% |
+| 10 | 0.0477 | 335 | 1.5% | 7.5% | 6.0% | 0.6% |
+| 30 | 0.0486 | 294 | 24.5% | 33.2% | 31.2% | 6.0% |
+| 1000 | 0.0517 | 278 | 44.5% | 42.6% | 45.0% | 13.3% |
 
 ### Serving: FAISS (d=64, 2,000 real user queries, CPU)
 
-The scaled rows replicate the real item vectors with noise to show how each index behaves at catalogue sizes the dataset does not reach.
+The scaled rows replicate the real item vectors with noise to show how each index behaves at catalogue sizes the dataset does not reach. Recall counts ties with the exact 10th score as hits.
 
 | Index | Items | Build s | p50 ms | p99 ms | Batch q/s | Recall@10 vs exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| FLAT | 25,612 | 0.0 | 0.708 | 0.987 | 17,973 | 1.000 |
-| HNSW | 25,612 | 1.4 | 0.139 | 0.271 | 41,757 | 0.999 |
-| IVF | 25,612 | 0.3 | 0.073 | 0.114 | 109,393 | 0.957 |
-| FLAT | 1,000,000 | 0.1 | 22.186 | 30.779 | 541 | 1.000 |
-| HNSW | 1,000,000 | 205.1 | 0.749 | 5.727 | 8,153 | 0.968 |
-| IVF | 1,000,000 | 2.9 | 2.304 | 4.554 | 1,318 | 0.956 |
+| FLAT | 25,612 | 0.0 | 0.570 | 0.802 | 17,402 | 1.000 |
+| HNSW | 25,612 | 1.4 | 0.135 | 0.226 | 40,554 | 0.999 |
+| IVF | 25,612 | 0.3 | 0.064 | 0.086 | 112,104 | 0.956 |
+| FLAT | 1,000,000 | 0.1 | 21.120 | 27.690 | 520 | 1.000 |
+| HNSW | 1,000,000 | 224.0 | 0.309 | 0.635 | 9,968 | 0.954 |
+| IVF | 1,000,000 | 1.6 | 1.277 | 2.196 | 1,293 | 0.983 |
 
 End-to-end API latency (in-process through the full ASGI stack, CPU, network excluded):
 
 | Endpoint | Requests | p50 ms | p95 ms | p99 ms |
 | --- | ---: | ---: | ---: | ---: |
-| /recommend/{user} | 200 | 30.0 | 48.7 | 65.2 |
-| /recommend/{user}?explore | 200 | 36.1 | 74.1 | 155.3 |
-| /similar/{item} | 200 | 8.5 | 13.7 | 15.9 |
-| /search/text | 200 | 143.7 | 258.3 | 307.3 |
+| /recommend/{user} | 200 | 30.0 | 37.7 | 42.0 |
+| /recommend/{user}?explore | 200 | 27.6 | 32.6 | 33.9 |
+| /similar/{item} | 200 | 5.1 | 6.1 | 6.4 |
+| /search/text | 200 | 97.4 | 147.3 | 209.8 |
 
-`/recommend` p50 by stage: retrieval 3.1 ms, sequential 7.5 ms, features 9.9 ms, rerank 4.7 ms, bandit 0.5 ms.
+`/recommend` p50 by stage: retrieval 2.6 ms, sequential 7.5 ms, features 8.0 ms, rerank 7.0 ms, bandit 0.4 ms.

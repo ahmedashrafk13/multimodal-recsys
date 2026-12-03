@@ -71,7 +71,7 @@ def train_heads(img_feat, txt_feat, tr, va, *, epochs=30, batch=512, lr=1e-3, wd
     Fi, Ft = torch.as_tensor(img_feat, device=device), torch.as_tensor(txt_feat, device=device)
     rng = np.random.default_rng(seed)
     best, best_state = -1, None
-    for ep in range(epochs):
+    for _ep in range(epochs):
         m.train()
         perm = rng.permutation(tr)
         for s in range(0, len(perm) - batch + 1, batch):
@@ -140,7 +140,7 @@ def train_resnet_contrastive(img_dir: Path, txt_feat: np.ndarray, tr: np.ndarray
     best, best_state, t0, hist = -1, None, time.time(), []
     for ep in range(epochs):
         m.train()
-        for x, ids, ok in dl:
+        for x, ids, _ok in dl:
             x, ids = x.to(device, non_blocking=True), ids.to(device)
             with torch.autocast("cuda", dtype=torch.float16, enabled=str(device).startswith("cuda")):
                 loss = info_nce(m.image(x), m.text(T[ids]), m.heads.logit_scale)

@@ -11,7 +11,7 @@ import os
 import queue
 import threading
 import time
-from typing import Callable, Iterable
+from collections.abc import Callable, Iterable
 
 TOPIC = "interactions"
 

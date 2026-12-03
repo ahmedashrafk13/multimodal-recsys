@@ -12,6 +12,7 @@ from mmrec.eval.metrics import accuracy, beyond_accuracy, hit_matrix
 from mmrec.features.definitions import WEEK, build_store, item_features_asof
 from mmrec.features.store import Entity, FeatureStore, FeatureView
 from mmrec.models.baselines import ALS, Popularity
+from mmrec.models.covisit import CoVisit
 from mmrec.models.sequential import SeqRec, bert4rec_batch, sasrec_batch
 from mmrec.models.two_tower import TwoTower, train_two_tower
 from mmrec.rank.reranker import ItemSide, build_candidates, candidate_recall, rank_topk, to_matrix, train_ranker
@@ -144,12 +145,15 @@ def test_reranker_end_to_end(bundle, content):
     n = bundle.n_items
     side = ItemSide.from_items(bundle.items, np.zeros((n, 512), np.float32), np.zeros((n, 512), np.float32),
                                content["text"], np.zeros(n, bool))
-    kw = dict(k_tt=40, k_sas=30, k_pop=10)
-    cv = build_candidates(es_v, pop.scorer, m.scorer, pop.scores(es_v.cutoff).numpy(),
+    kw = dict(k_tt=40, k_sas=30, k_cv=20, k_pop=10)
+    co_v = CoVisit(n).fit(bundle.inter, es_v.cutoff)
+    co_t = CoVisit(n).fit(bundle.inter, es_t.cutoff)
+    cv = build_candidates(es_v, pop.scorer, m.scorer, co_v.scorer, pop.scores(es_v.cutoff).numpy(),
                           item_features_asof(fs, n, es_v.cutoff), side, **kw)
-    assert to_matrix(cv).shape[1] == 19 and candidate_recall(cv, es_v) > 0
+    assert to_matrix(cv).shape[1] == 21 and candidate_recall(cv, es_v) > 0
+    assert es_v.avail[cv["item"]].all(), "no candidate may be an item launched after the cutoff"
     ranker = train_ranker(cv, log=lambda *_: None)
-    ct = build_candidates(es_t, pop.scorer, m.scorer, pop.scores(es_t.cutoff).numpy(),
+    ct = build_candidates(es_t, pop.scorer, m.scorer, co_t.scorer, pop.scores(es_t.cutoff).numpy(),
                           item_features_asof(fs, n, es_t.cutoff), side, **kw)
     top = rank_topk(ct, ranker.predict(to_matrix(ct)), len(es_t), K=20)
     res = evaluate_topk(top, es_t, bundle, ks=(10, 20))
@@ -240,3 +244,25 @@ def test_in_memory_bus_replay():
         threading.Event().wait(0.05)
     stop.set()
     assert [e["item"] for e in got] == list(range(50))
+
+
+# ------------------------------------------------------------------ catalogue-at-cutoff protocol
+def test_targets_and_rankings_only_use_items_launched_before_cutoff(bundle):
+    for stage in ("val", "test"):
+        es = bundle.eval_set(stage)
+        assert (bundle.first_seen[es.tgt_items] < es.cutoff).all()
+        assert np.array_equal(es.avail, bundle.first_seen < es.cutoff)
+        pop = Popularity(bundle)
+        top = topk_from_scorer(pop.scorer, es, bundle.n_items, K=20)
+        assert es.avail[top].all(), "a model must never rank an item that did not exist at the cutoff"
+
+
+def test_covisit_ignores_events_at_or_after_cutoff(bundle):
+    cut = bundle.t_test
+    a = CoVisit(bundle.n_items).fit(bundle.inter, cut)
+    later = bundle.inter.copy()
+    later.loc[later.ts >= cut, "item"] = 0  # rewrite the future: must not change anything
+    b = CoVisit(bundle.n_items).fit(later, cut)
+    assert (a.C != b.C).nnz == 0
+    s = a.score_hists([np.array([1, 2, 3]), np.zeros(0, np.int64)])
+    assert s.shape == (2, bundle.n_items) and (s[1] == 0).all()

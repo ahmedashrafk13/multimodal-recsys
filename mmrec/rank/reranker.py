@@ -1,9 +1,11 @@
 """Stage 3: candidate generation from several sources + LightGBM LambdaMART re-ranking.
 
-Candidates per request: two-tower top-K ∪ SASRec top-K ∪ recent-popularity top-K (history excluded).
+Candidates per request: two-tower top-K ∪ SASRec top-K ∪ co-visitation top-K ∪ recent-popularity top-K
+(history and items launched after the cutoff excluded).
 Features per (request, candidate):
   retrieval  tt_score, tt_rank                    two-tower score and its full-catalog rank
   sequential sas_score, sas_rank                  SASRec score and rank
+  item-item  cv_score, cv_rank                    time-decayed co-visitation with the recent history
   multimodal img_sim        candidate CLIP image · mean CLIP image of the last 10 history items
              img_txt_sim    candidate CLIP image · mean CLIP *text* of the last 10 history titles (cross-modal)
              txt_sim        candidate MiniLM text · mean MiniLM text of the history
@@ -24,7 +26,7 @@ import torch
 from ..data.bundle import EvalSet
 
 FEATURES = [
-    "tt_score", "tt_rank", "sas_score", "sas_rank", "img_sim", "img_txt_sim", "txt_sim",
+    "tt_score", "tt_rank", "sas_score", "sas_rank", "cv_score", "cv_rank", "img_sim", "img_txt_sim", "txt_sim",
     "log_pop_all", "log_pop_7d", "log_pop_30d", "avg_rating", "item_age_days", "item_days_since_last",
     "user_days_since_last", "hist_len", "same_store_frac", "same_cat_frac", "has_image", "log_price",
 ]
@@ -41,7 +43,7 @@ class ItemSide:
     log_price: np.ndarray
 
     @classmethod
-    def from_items(cls, items: pd.DataFrame, clip_img, clip_txt, text, has_image) -> "ItemSide":
+    def from_items(cls, items: pd.DataFrame, clip_img, clip_txt, text, has_image) -> ItemSide:
         price = items.price.to_numpy(dtype=np.float64, na_value=np.nan)
         return cls(clip_img, clip_txt, text, has_image,
                    pd.factorize(items.store)[0], pd.factorize(items.category)[0], np.log1p(price))
@@ -68,8 +70,8 @@ ITEM_FEATS = ("log_pop_all", "log_pop_7d", "log_pop_30d", "avg_rating", "item_ag
 
 
 def featurize(cand: np.ndarray, hist: np.ndarray, hist_ts: np.ndarray, cutoff: int, tt: np.ndarray,
-              tt_rank: np.ndarray, sa: np.ndarray, sa_rank: np.ndarray, ifeat: dict[str, np.ndarray],
-              side: ItemSide) -> dict[str, np.ndarray]:
+              tt_rank: np.ndarray, sa: np.ndarray, sa_rank: np.ndarray, cv: np.ndarray, cv_rank: np.ndarray,
+              ifeat: dict[str, np.ndarray], side: ItemSide) -> dict[str, np.ndarray]:
     """Feature rows for one request's candidates. Shared by offline training/eval and the online API, so
     the served features are computed by exactly the code the ranker was trained on."""
     n = len(cand)
@@ -78,6 +80,7 @@ def featurize(cand: np.ndarray, hist: np.ndarray, hist_ts: np.ndarray, cutoff: i
     p_mini = _profile(side.text, hist, last=50)
     f = {
         "tt_score": tt[cand], "tt_rank": tt_rank[cand], "sas_score": sa[cand], "sas_rank": sa_rank[cand],
+        "cv_score": np.log1p(np.maximum(cv[cand], 0)), "cv_rank": cv_rank[cand],
         "img_sim": side.clip_img[cand] @ p_img, "img_txt_sim": side.clip_img[cand] @ p_txt,
         "txt_sim": side.text[cand] @ p_mini,
         **{c: ifeat[c][cand] for c in ITEM_FEATS},
@@ -102,38 +105,51 @@ def build_candidates(
     es: EvalSet,
     tt_scorer,
     sas_scorer,
+    cv_scorer,
     pop_recent: np.ndarray,
     item_feats: pd.DataFrame,
     side: ItemSide,
     *,
     k_tt: int = 150,
     k_sas: int = 100,
-    k_pop: int = 50,
+    k_cv: int = 100,
+    k_pop: int = 200,
     batch: int = 256,
 ) -> dict[str, np.ndarray]:
     """Returns flat arrays: req (request index), item, label, and one array per feature."""
     cols: dict[str, list] = {c: [] for c in ["req", "item", "label", *FEATURES]}
-    pop_order = np.argsort(-pop_recent)
+    gone = None if es.avail is None else torch.as_tensor(~es.avail)
+    pop_order = np.argsort(-np.where(es.avail if es.avail is not None else True, pop_recent, -np.inf))
     ifeat = item_feature_arrays(item_feats)
     for s in range(0, len(es), batch):
         idx = np.arange(s, min(s + batch, len(es)))
         with torch.no_grad():
             tt = tt_scorer(es, idx).float()
             sa = sas_scorer(es, idx).float()
+            cv = cv_scorer(es, idx).float()
+            for x in (tt, sa, cv):
+                if gone is not None:
+                    x[:, gone.to(x.device)] = -torch.inf
             for j, r in enumerate(idx):  # exclude history from every source
-                h = torch.as_tensor(es.hist(r), device=tt.device)
-                tt[j, h] = -torch.inf
+                h = torch.as_tensor(es.hist(r))
+                tt[j, h.to(tt.device)] = -torch.inf
                 sa[j, h.to(sa.device)] = -torch.inf
-            tt_rank, sa_rank = _ranks(tt).cpu().numpy(), _ranks(sa).cpu().numpy()
+                cv[j, h] = -torch.inf
+            tt_rank, sa_rank, cv_rank = _ranks(tt).cpu().numpy(), _ranks(sa).cpu().numpy(), _ranks(cv).numpy()
             tt_top = torch.topk(tt, k_tt, 1).indices.cpu().numpy()
             sa_top = torch.topk(sa, k_sas, 1).indices.cpu().numpy()
-            tt, sa = tt.cpu().numpy(), sa.cpu().numpy()
+            cv_val, cv_top = torch.topk(cv, k_cv, 1)
+            cv_ok = (cv_val > 0).numpy()  # only items that actually co-occur with the history
+            cv_top = cv_top.numpy()
+            tt, sa, cv = tt.cpu().numpy(), sa.cpu().numpy(), cv.numpy()
         for j, r in enumerate(idx):
             hist = es.hist(r)
             hs = set(hist.tolist())
             pop = [i for i in pop_order[: k_pop + len(hist)] if i not in hs][:k_pop]
-            cand = np.array(list(dict.fromkeys([*tt_top[j].tolist(), *sa_top[j].tolist(), *pop])))
-            f = featurize(cand, hist, es.hist_times(r), es.cutoff, tt[j], tt_rank[j], sa[j], sa_rank[j], ifeat, side)
+            cand = np.array(list(dict.fromkeys([*tt_top[j].tolist(), *sa_top[j].tolist(),
+                                                *cv_top[j][cv_ok[j]].tolist(), *pop])))
+            f = featurize(cand, hist, es.hist_times(r), es.cutoff, tt[j], tt_rank[j], sa[j], sa_rank[j],
+                          cv[j], cv_rank[j], ifeat, side)
             cols["req"].append(np.full(len(cand), r))
             cols["item"].append(cand)
             cols["label"].append(np.isin(cand, es.targets(r)).astype(np.float32))

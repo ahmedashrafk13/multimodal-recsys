@@ -19,4 +19,5 @@ pillow
 tqdm
 pytest
 httpx
-kafka-python  # optional: only used when KAFKA_BOOTSTRAP is set
+matplotlib
+kafka-python>=2.1  # only used when KAFKA_BOOTSTRAP is set; tested against Kafka 4.3.2
